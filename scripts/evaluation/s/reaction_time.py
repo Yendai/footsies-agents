@@ -70,6 +70,16 @@ def main(seeds: int | None = None, timesteps: int = int(1e6), processes: int = 1
             "reaction_correction_every_15":     "15-step model",
             "reaction_correction_skippers":     "Multiple models"
         },
+        # Necessary for grayscale visibility
+        line_style_mapping={
+            "reaction_correction_control":      "solid",
+            "reaction_correction_none":         "solid",
+            "reaction_correction_every_1":      (0, (1, 1)),
+            "reaction_correction_every_3":      (0, (2, 1)),
+            "reaction_correction_every_5":      (0, (4, 1)),
+            "reaction_correction_every_15":     (0, (10, 1)),
+            "reaction_correction_skippers":     "dashdot"
+        },
         ylim=(0, 1),
     )
 

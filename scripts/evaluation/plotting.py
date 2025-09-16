@@ -3,6 +3,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from math import isnan
 from opponents.curriculum import CurriculumManager
+import matplotlib
 
 
 def plot_data(
@@ -17,6 +18,7 @@ def plot_data(
     ylim: tuple[float | None, float | None] | None = None,
     ylim_truncate: bool = True, # only set ylim if the graph, by default, goes beyond those limits
     run_name_mapping: dict[str, str] | None = None,
+    line_style_mapping: dict[str, str | tuple[int | tuple[int, ...], ...]] | None = None,
     attr_name: str = "Val"
 ):
     # Compact columns names (mean, std, mean exp, std exp)
@@ -27,10 +29,13 @@ def plot_data(
     
     # Smooth the values (make exponential moving average) and plot them
     alpha = 1 - exp_factor
-    for df in dfs.values():
+    for name, df in dfs.items():
+        kwargs = {}
         df[c_me] = df[c_m].ewm(alpha=alpha).mean()
         df[c_se] = df[c_s].ewm(alpha=alpha).mean()
-        plt.plot(df.Idx, df[c_me])
+        if line_style_mapping and (line_style := line_style_mapping.get(name)):
+            kwargs["linestyle"] = line_style
+        plt.plot(df.Idx, df[c_me], **kwargs)
 
     for df in dfs.values():
         if df[c_se].isna().all():
