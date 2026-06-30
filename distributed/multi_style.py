@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 from subprocess import Popen
 from time import sleep
@@ -8,12 +9,12 @@ from typing import Sequence
 import logging
 import re
 
-from distributed.opponent_pool import SharedOpponentPool, parse_style_from_name
+from distributed.opponent_pool import OpponentSample, SharedOpponentPool, parse_style_from_name
 
 LOGGER = logging.getLogger("main.distributed.multi-style")
 
 
-_STEP_REGEX = re.compile(r"(?:step|updates?)[_-]?(\\d+)", re.IGNORECASE)
+_STEP_REGEX = re.compile(r"(?:step|updates?)[_-]?(\d+)", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +24,7 @@ class TrainerProcessSpec:
     style: str
     command: tuple[str, ...]
     snapshot_root: str
+    pythonpath_entries: tuple[str, ...] = ()
 
 
 class MultiStyleCoordinator:
@@ -49,7 +51,12 @@ class MultiStyleCoordinator:
                 raise RuntimeError(f"trainer for style '{spec.style}' already running")
 
             LOGGER.info("Launching trainer for style '%s' with command: %s", spec.style, " ".join(spec.command))
-            self._procs[spec.style] = Popen(spec.command)
+            env = os.environ.copy()
+            if spec.pythonpath_entries:
+                existing = env.get("PYTHONPATH", "")
+                injected = os.pathsep.join(spec.pythonpath_entries)
+                env["PYTHONPATH"] = injected if not existing else os.pathsep.join((injected, existing))
+            self._procs[spec.style] = Popen(spec.command, env=env)
 
     def poll_and_register_snapshots(self):
         """Scan snapshot roots and register unseen checkpoints into the pool."""
@@ -73,9 +80,21 @@ class MultiStyleCoordinator:
     def all_trainers_running(self) -> bool:
         return all(proc.poll() is None for proc in self._procs.values())
 
+    def any_trainer_failed(self) -> bool:
+        """Whether at least one trainer exited with non-zero status."""
+        for proc in self._procs.values():
+            code = proc.poll()
+            if code is not None and code != 0:
+                return True
+        return False
+
+    def sample_opponent_snapshot(self, global_step: int) -> OpponentSample:
+        """Worker-facing API for sampling from the shared pool."""
+        return self.pool.sample_opponent(global_step=global_step)
+
     def wait(self, poll_seconds: float = 15.0):
         """Keep discovering snapshots while trainers run."""
-        while self.all_trainers_running():
+        while self.all_trainers_running() and not self.any_trainer_failed():
             self.poll_and_register_snapshots()
             sleep(poll_seconds)
 

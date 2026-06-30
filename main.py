@@ -7,6 +7,7 @@ import logging
 import json
 import datetime
 import random
+import re
 from gymnasium import Env, Wrapper
 from gymnasium.wrappers.flatten_observation import FlattenObservation
 from gymnasium.wrappers.transform_observation import TransformObservation
@@ -31,6 +32,9 @@ from args import MainArgs, parse_args, EnvArgs
 from opponents.self_play import SelfPlayManager
 from opponents.curriculum import BSpecialSpammer, CurriculumManager, BSpammer, NSpecialSpammer, NSpammer, WhiffPunisher
 from opponents.base import OpponentManager
+from opponents.shared_pool import SharedPoolOpponentManager
+from distributed.bridge_loader import SnapshotLoaderConfig, bootstrap_footsies_gym, create_snapshot_opponent_loader
+from distributed.opponent_pool import SharedOpponentPool
 from intrinsic.base import IntrinsicRewardScheme
 from dataclasses import asdict
 from stable_baselines3.common.callbacks import BaseCallback
@@ -41,6 +45,7 @@ from torch.utils.tensorboard import SummaryWriter # type: ignore
 from agents.wrappers import OpponentManagerWrapper
 
 LOGGER = logging.getLogger("main")
+_STEP_REGEX = re.compile(r"(?:step|updates?)[_-]?(\d+)", re.IGNORECASE)
 
 
 def import_sb3(model: str, env: Env, parameters: dict) -> BaseAlgorithm:
@@ -277,10 +282,42 @@ def observation_to_torch(obs: np.ndarray) -> T.Tensor:
     return T.from_numpy(obs).float().unsqueeze(0)
 
 
+def _extract_step(name: str) -> int:
+    match = _STEP_REGEX.search(name)
+    if match is None:
+        return 0
+    return int(match.group(1))
+
+
+def register_shared_pool_snapshots(pool: SharedOpponentPool, snapshot_roots: dict[str, int | float | bool | str]) -> int:
+    """Scan style-tagged roots and register discovered checkpoints in the pool."""
+    discovered = 0
+    for style, root_raw in snapshot_roots.items():
+        root = os.fspath(root_raw)
+        if not os.path.exists(root):
+            LOGGER.warning("Shared-pool snapshot root for style '%s' does not exist: %s", style, root)
+            continue
+
+        for current_root, dirs, _ in os.walk(root):
+            # We only care about checkpoint-like directories that contain an actor file.
+            for d in dirs:
+                candidate = os.path.join(current_root, d)
+                actor_path = os.path.join(candidate, "actor")
+                if os.path.exists(actor_path):
+                    pool.register_snapshot(
+                        style=style,
+                        learner_step=_extract_step(d),
+                        checkpoint_path=candidate,
+                    )
+                    discovered += 1
+
+    return discovered
+
+
 def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent: bool = False, seed: int | None = None) -> Env:
     # Create environment with initial wrappers
     if args.is_footsies:
-        opponent = dummy_opponent if use_custom_opponent or args.self_play.enabled or args.curriculum.enabled else None
+        opponent = dummy_opponent if use_custom_opponent or args.self_play.enabled or args.curriculum.enabled or args.shared_pool.enabled else None
 
         env = FootsiesEnv(
             opponent=opponent,
@@ -403,6 +440,36 @@ def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent:
             LOGGER.info("Activated curriculum learning")
 
             env = OpponentManagerWrapper(env, curriculum_manager)
+
+        elif args.shared_pool.enabled:
+            bootstrap_footsies_gym(args.shared_pool.footsies_project_root)
+
+            pool = SharedOpponentPool(
+                recent_k_per_style=args.shared_pool.recent_k_per_style,
+                recent_prob_start=args.shared_pool.recent_prob_start,
+                recent_prob_end=args.shared_pool.recent_prob_end,
+                anneal_steps=args.shared_pool.anneal_steps,
+                seed=args.shared_pool.seed,
+            )
+            discovered = register_shared_pool_snapshots(pool, args.shared_pool.snapshot_roots)
+            if discovered == 0 and args.shared_pool.require_snapshots:
+                raise ValueError("shared-pool mode was enabled but no snapshots were discovered")
+
+            loader = create_snapshot_opponent_loader(
+                env,
+                config=SnapshotLoaderConfig(
+                    default_model=args.shared_pool.default_model,
+                ),
+            )
+            manager = SharedPoolOpponentManager(
+                pool=pool,
+                loader=loader,
+                initial_global_step=args.shared_pool.initial_global_step,
+            )
+
+            LOGGER.info("Activated shared-pool opponents with %s discovered snapshots", discovered)
+
+            env = OpponentManagerWrapper(env, manager)
 
     if seed is not None:
         env.action_space.seed(seed)
@@ -564,7 +631,7 @@ def main(args: MainArgs):
         LOGGER.info(agent_initialization_msg)
 
     if args.misc.load:
-        load_agent(agent, args.agent.name)
+        load_agent(agent, args.agent.name, folder=args.misc.model_folder)
 
     if args.against_self:
         if isinstance(agent, BaseAlgorithm):
@@ -721,9 +788,9 @@ def main(args: MainArgs):
                 close_resources(env, agent)
                 
     if args.misc.save:
-        save_agent(agent, args.agent.name)
-        save_agent_parameters(args.agent.kwargs, args.agent.name)
-        save_agent_training_args(asdict(args), args.agent.name)
+        save_agent(agent, args.agent.name, folder=args.misc.model_folder)
+        save_agent_parameters(args.agent.kwargs, args.agent.name, folder=args.misc.model_folder)
+        save_agent_training_args(asdict(args), args.agent.name, folder=args.misc.model_folder)
 
 
 if __name__ == "__main__":

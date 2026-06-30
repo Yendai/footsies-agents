@@ -82,6 +82,8 @@ class MiscArgs:
     """Whether the agent is saved to disk after training"""
     load: bool = True
     """Whether the agent is loaded from disk before training"""
+    model_folder: str = "saved"
+    """Root folder for loading/saving agent checkpoints"""
     
     log_tensorboard: bool = True
     """Whether the agent is logged (Tensorboard logs)"""
@@ -157,6 +159,8 @@ class EnvArgs:
     """Arguments for self-play"""
     curriculum: "CurriculumArgs" = field(default_factory=lambda: CurriculumArgs())
     """Arguments for curriculum learning"""
+    shared_pool: "SharedPoolArgs" = field(default_factory=lambda: SharedPoolArgs())
+    """Arguments for shared-pool opponent sampling"""
 
     name: str = "FOOTSIES"
     """Gymnasium environment to use. The special value 'FOOTSIES' instantiates the FOOTSIES environment"""
@@ -186,8 +190,13 @@ class EnvArgs:
     """Whether to transform environment observations to torch tensors"""
 
     def __post_init__(self):
-        if self.self_play.enabled and self.curriculum.enabled:
-            raise ValueError("can't use both self-play and curriculum learning at the same time")
+        enabled_opponent_managers = sum((
+            self.self_play.enabled,
+            self.curriculum.enabled,
+            self.shared_pool.enabled,
+        ))
+        if enabled_opponent_managers > 1:
+            raise ValueError("only one opponent-manager mode can be enabled at a time: self-play, curriculum, or shared-pool")
 
     @property
     def is_footsies(self) -> bool:
@@ -256,6 +265,36 @@ class CurriculumArgs:
     """The number of episodes to consider when calculating the win rate"""
     episode_threshold: int | None = None
     """The maximum number of episodes allowed for the agent to beat the current curriculum opponent before passing on to the next"""
+
+
+@dataclass
+class SharedPoolArgs:
+    enabled: bool = False
+    """Enable shared-pool opponent sampling from previously saved snapshots"""
+    footsies_project_root: str | None = "C:/Users/Tendai/Footsies-RL-Agent"
+    """Local Footsies-RL-Agent root. If provided, footsies_gym will be imported from source."""
+    snapshot_roots: Dict[str, int | float | bool | str] = field(default_factory=lambda: {
+        "aggressive": "meta_agent/checkpoints/aggressive",
+        "balanced": "meta_agent/checkpoints/balanced",
+        "defensive": "meta_agent/checkpoints/defensive",
+    })
+    """Mapping style -> snapshot root folder to scan for saved checkpoints"""
+    default_model: str | None = None
+    """Fallback model initializer name if snapshot metadata doesn't include one"""
+    recent_k_per_style: int = 5
+    """How many latest checkpoints per style are considered recent"""
+    recent_prob_start: float = 0.8
+    """Initial probability mass assigned to recent checkpoints"""
+    recent_prob_end: float = 0.1
+    """Final probability mass assigned to recent checkpoints"""
+    anneal_steps: int = 1_000_000
+    """Global-step horizon for linear probability annealing"""
+    initial_global_step: int = 0
+    """Initial global step used for shared-pool annealing"""
+    seed: int | None = None
+    """Optional RNG seed for deterministic opponent sampling"""
+    require_snapshots: bool = True
+    """Whether to error if no compatible snapshots are discovered"""
 
 
 @dataclass

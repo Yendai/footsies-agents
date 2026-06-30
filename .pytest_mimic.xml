@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="3" skipped="0" tests="3" time="1255.677" timestamp="2026-06-30T09:31:05.876646-04:00" hostname="DESKTOP-VVBRBT5"><testcase classname="tests.test_mimic" name="test_non_recurrent" time="18.643"><failure message="assert 6.577747704326242 &lt; 5.0">il_dataset = &lt;function il_dataset.&lt;locals&gt;.dataset_iterator at 0x00000262E8E2CEA0&gt;
+
+    def test_non_recurrent(il_dataset: Iterator):
+        mimic, _ = mimic_(
+            observation_space_size=36,
+            action_space_size=9,
+            dynamic_loss_weights=True,
+            dynamic_loss_weights_max=10.0,
+            entropy_coef=0.3,
+            learning_rate=1e-2,
+            scar_size=1,
+            scar_min_loss=float("+inf"),
+            use_p1_model=True,
+            use_p2_model=True,
+            recurrent=False,
+        )
+    
+        assert mimic.p1_model is not None
+        assert mimic.p2_model is not None
+        assert mimic.learn_p1
+        assert mimic.learn_p2
+        assert not mimic.p1_model.network.is_recurrent
+        assert not mimic.p2_model.network.is_recurrent
+    
+        for obs, _, _, p1_action, p2_action, terminated in il_dataset():
+            mimic.update_with_simple_actions(obs, p1_action, p2_action, terminated)
+    
+            # Only train for one episode, since here it takes longer
+            if terminated:
+                break
+    
+        p1_loss = mimic.evaluate_p1_average_loss_and_clear()
+        p2_loss = mimic.evaluate_p2_average_loss_and_clear()
+    
+        # TODO: loss values not checked
+&gt;       assert 0.0 &lt; p1_loss &lt; 5.0
+E       assert 6.577747704326242 &lt; 5.0
+
+tests\test_mimic.py:41: AssertionError</failure></testcase><testcase classname="tests.test_mimic" name="test_recurrent" time="581.255"><failure message="assert 0.7331306047216057 &lt; 0.435531">il_dataset = &lt;function il_dataset.&lt;locals&gt;.dataset_iterator at 0x00000262E8E2CEA0&gt;
+
+    def test_recurrent(il_dataset: Callable[[], Iterator]):
+        mimic, _ = mimic_(
+            observation_space_size=36,
+            action_space_size=9,
+            dynamic_loss_weights=False,
+            dynamic_loss_weights_max=10.0,
+            entropy_coef=0.3,
+            learning_rate=1e-2,
+            scar_size=1,
+            scar_min_loss=float("+inf"),
+            use_p1_model=True,
+            use_p2_model=True,
+            recurrent=True,
+        )
+    
+        p1_loss, p2_loss = recurrent_run(mimic, il_dataset)
+    
+&gt;       assert 0.435530 &lt; p1_loss &lt; 0.435531
+E       assert 0.7331306047216057 &lt; 0.435531
+
+tests\test_mimic.py:103: AssertionError</failure></testcase><testcase classname="tests.test_mimic" name="test_recurrent_dynamic_loss" time="650.368"><failure message="assert 2.9204087375868113 &lt; 2.086575">il_dataset = &lt;function il_dataset.&lt;locals&gt;.dataset_iterator at 0x00000262E8E2CEA0&gt;
+
+    def test_recurrent_dynamic_loss(il_dataset: Callable[[], Iterator]):
+        mimic, _ = mimic_(
+            observation_space_size=36,
+            action_space_size=9,
+            dynamic_loss_weights=True,
+            dynamic_loss_weights_max=10.0,
+            entropy_coef=0.3,
+            learning_rate=1e-2,
+            scar_size=1,
+            scar_min_loss=float("+inf"),
+            use_p1_model=True,
+            use_p2_model=True,
+            recurrent=True,
+        )
+    
+        p1_loss, p2_loss = recurrent_run(mimic, il_dataset)
+    
+&gt;       assert 2.086574 &lt; p1_loss &lt; 2.086575
+E       assert 2.9204087375868113 &lt; 2.086575
+
+tests\test_mimic.py:124: AssertionError</failure></testcase></testsuite></testsuites>
