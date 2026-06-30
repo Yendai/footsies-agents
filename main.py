@@ -8,6 +8,7 @@ import json
 import datetime
 import random
 import re
+import csv
 from gymnasium import Env, Wrapper
 from gymnasium.wrappers.flatten_observation import FlattenObservation
 from gymnasium.wrappers.transform_observation import TransformObservation
@@ -161,9 +162,11 @@ def train(
     env: Env,
     n_episodes: int | None = None,
     n_timesteps: int | None = None,
+    update_interval_steps: int = 1,
     penalize_truncation: float | None = None,
     intrinsic_reward_scheme: IntrinsicRewardScheme | None = None,
     episode_finished_callback: Callable[[int], None] = lambda episode: None,
+    step_finished_callback: Callable[[int, FootsiesAgentBase], bool] = lambda step, agent: False,
     progress_bar: bool = True,
     progress_bar_kwargs: dict | None = None,
     skip_freeze: bool = True,
@@ -178,9 +181,11 @@ def train(
     - `env`: the Gymnasium environment to train on
     - `n_episodes`: if specified, the number of training episodes. Should not be specified along with `n_timesteps`
     - `n_timesteps`: if specified, the number of timesteps to train on. Should not be specified along with `n_episodes`
+    - `update_interval_steps`: how many environment steps to collect before applying updates
     - `penalize_truncation`: penalize the agent if the time limit was exceeded, to discourage lengthening the episode
     - `intrinsic_reward`: the intrinsic reward scheme to use, if any
     - `episode_finished_callback`: function that will be called after each episode is finished
+    - `step_finished_callback`: function called after each environment step with global step and agent
     - `progress_bar`: whether to display a progress bar (with `tqdm`)
     - `progress_bar_kwargs`: keyword arguments to pass to the `tqdm` progress bar
     - `skip_freeze`: whether to skip environment freezes, such as histop in FOOTSIES
@@ -220,7 +225,22 @@ def train(
 
     timestep_counter = 0
 
+    if update_interval_steps <= 0:
+        raise ValueError("update_interval_steps must be greater than 0")
+
+    pending_updates: list[tuple] = []
+
+    stop_requested = False
+
+    def flush_pending_updates():
+        nonlocal pending_updates
+        for upd in pending_updates:
+            agent.update(*upd)
+        pending_updates = []
+
     for episode in training_iterator:
+        if stop_requested:
+            break
         obs, info = env.reset(seed=seed)
         
         terminated = False
@@ -253,11 +273,18 @@ def train(
                     LOGGER.warning("'intrinsic reward' key already present in info, will overwrite it although it shouldn't be present in the first place")
                 info["intrinsic_reward"] = intrinsic_reward
 
-            agent.update(obs, next_obs, reward, terminated, truncated, info, next_info)
+            pending_updates.append((obs, next_obs, reward, terminated, truncated, info, next_info))
+            if len(pending_updates) >= update_interval_steps or terminated or truncated:
+                flush_pending_updates()
+
             obs = next_obs
             info = next_info
 
             timestep_counter += 1
+            stop_requested = step_finished_callback(timestep_counter, agent)
+            if stop_requested:
+                flush_pending_updates()
+                break
 
         LOGGER.debug("Episode finished with reward %s and info %s, with termination (%s) or truncation (%s)", reward, info, terminated, truncated)
 
@@ -312,6 +339,19 @@ def register_shared_pool_snapshots(pool: SharedOpponentPool, snapshot_roots: dic
                     discovered += 1
 
     return discovered
+
+
+def count_periodic_snapshots(model_folder: str, agent_name: str) -> int:
+    """Count periodic snapshot directories for the given agent name."""
+    if not os.path.exists(model_folder):
+        return 0
+
+    prefix = f"{agent_name}_step_"
+    return sum(
+        1
+        for child in os.listdir(model_folder)
+        if child.startswith(prefix) and os.path.isdir(os.path.join(model_folder, child))
+    )
 
 
 def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent: bool = False, seed: int | None = None) -> Env:
@@ -723,14 +763,184 @@ def main(args: MainArgs):
             close_resources(env, agent)
 
     else:
+        last_snapshot_step = 0
+        warmup_history: deque[tuple[int, float, float]] = deque([], maxlen=args.warmup_stop.history_windows)
+        warmup_plateau_passes = 0
+        previous_warmup_eval: tuple[int, float, float, int, int] | None = None
+        warmup_gate_file = None
+        warmup_gate_writer = None
+
+        if args.warmup_stop.enabled:
+            os.makedirs(log_dir, exist_ok=True)
+            warmup_gate_file = open(os.path.join(log_dir, "warmup_gate.csv"), "wt", newline="")
+            warmup_gate_writer = csv.writer(warmup_gate_file, dialect="unix", quoting=csv.QUOTE_MINIMAL)
+            warmup_gate_writer.writerow((
+                "step",
+                "win_rate",
+                "entropy",
+                "snapshot_count",
+                "plateau_passes",
+                "criteria_met",
+                "prev_step",
+                "prev_win_rate",
+                "prev_entropy",
+                "prev_snapshot_count",
+                "prev_plateau_passes",
+                "delta_win_rate",
+                "delta_entropy",
+                "delta_snapshot_count",
+                "delta_plateau_passes",
+            ))
+
+        def periodic_snapshot_callback(step: int, current_agent: FootsiesAgentBase):
+            nonlocal last_snapshot_step
+
+            interval = args.misc.snapshot_publish_interval_steps
+            if interval <= 0:
+                return
+            if step - last_snapshot_step < interval:
+                return
+
+            snapshot_name = f"{args.agent.name}_step_{step}"
+            save_agent(current_agent, snapshot_name, folder=args.misc.model_folder)
+            save_agent_parameters(args.agent.kwargs, snapshot_name, folder=args.misc.model_folder)
+            last_snapshot_step = step
+            LOGGER.info("Published periodic snapshot '%s' at step %s", snapshot_name, step)
+
+        def warmup_stop_callback(step: int, current_agent: FootsiesAgentBase) -> bool:
+            nonlocal warmup_plateau_passes
+            nonlocal previous_warmup_eval
+
+            if not args.warmup_stop.enabled:
+                return False
+            if step < args.warmup_stop.min_steps:
+                return False
+            if step >= args.warmup_stop.max_steps:
+                LOGGER.info("Warmup hard stop reached at step %s", step)
+                return True
+            if step % args.misc.log_frequency != 0:
+                return False
+            if not isinstance(current_agent, TrainingLoggerWrapper):
+                LOGGER.warning("Warmup-stop requires TrainingLoggerWrapper metrics; skipping automatic stop")
+                return False
+
+            entropy = current_agent.evaluate_custom_metric("Learning/Policy entropy")
+            if entropy is None:
+                LOGGER.warning("Warmup-stop could not evaluate policy entropy; skipping automatic stop")
+                return False
+
+            win_rate = current_agent.win_rate
+            warmup_history.append((step, win_rate, float(entropy)))
+
+            if len(warmup_history) < args.warmup_stop.history_windows:
+                return False
+
+            snapshot_count = count_periodic_snapshots(args.misc.model_folder, args.agent.name)
+            recent_win_rates = [entry[1] for entry in warmup_history]
+            recent_entropies = [entry[2] for entry in warmup_history]
+
+            criteria_met = (
+                win_rate >= args.warmup_stop.win_rate_threshold
+                and min(recent_entropies) >= args.warmup_stop.entropy_floor
+                and (max(recent_win_rates) - min(recent_win_rates)) <= args.warmup_stop.win_rate_plateau_delta
+                and (max(recent_entropies) - min(recent_entropies)) <= args.warmup_stop.entropy_plateau_delta
+                and snapshot_count >= args.warmup_stop.snapshot_count_min
+            )
+
+            if criteria_met:
+                warmup_plateau_passes += 1
+            else:
+                warmup_plateau_passes = 0
+
+            prev_step, prev_win_rate, prev_entropy, prev_snapshot_count, prev_plateau_passes = previous_warmup_eval if previous_warmup_eval is not None else (None, None, None, None, None)
+            delta_win_rate = (win_rate - prev_win_rate) if prev_win_rate is not None else None
+            delta_entropy = (float(entropy) - prev_entropy) if prev_entropy is not None else None
+            delta_snapshot_count = (snapshot_count - prev_snapshot_count) if prev_snapshot_count is not None else None
+            delta_plateau_passes = (warmup_plateau_passes - prev_plateau_passes) if prev_plateau_passes is not None else None
+
+            LOGGER.info(
+                "Warmup gate eval step=%s win_rate=%.3f entropy=%.3f snapshots=%s plateau_passes=%s criteria_met=%s prev_win_rate=%s prev_entropy=%s prev_snapshots=%s prev_plateau_passes=%s",
+                step,
+                win_rate,
+                float(entropy),
+                snapshot_count,
+                warmup_plateau_passes,
+                criteria_met,
+                f"{prev_win_rate:.3f}" if prev_win_rate is not None else "n/a",
+                f"{prev_entropy:.3f}" if prev_entropy is not None else "n/a",
+                prev_snapshot_count if prev_snapshot_count is not None else "n/a",
+                prev_plateau_passes if prev_plateau_passes is not None else "n/a",
+            )
+
+            if isinstance(current_agent, TrainingLoggerWrapper) and current_agent.summary_writer is not None:
+                writer = current_agent.summary_writer
+                writer.add_scalar("WarmupGate/Win rate", win_rate, step)
+                writer.add_scalar("WarmupGate/Entropy", float(entropy), step)
+                writer.add_scalar("WarmupGate/Snapshot count", snapshot_count, step)
+                writer.add_scalar("WarmupGate/Plateau passes", warmup_plateau_passes, step)
+                writer.add_scalar("WarmupGate/Criteria met", int(criteria_met), step)
+
+                if prev_win_rate is not None:
+                    writer.add_scalar("WarmupGate/Previous win rate", prev_win_rate, step)
+                    writer.add_scalar("WarmupGate/Delta win rate", delta_win_rate, step)
+                if prev_entropy is not None:
+                    writer.add_scalar("WarmupGate/Previous entropy", prev_entropy, step)
+                    writer.add_scalar("WarmupGate/Delta entropy", delta_entropy, step)
+                if prev_snapshot_count is not None:
+                    writer.add_scalar("WarmupGate/Previous snapshot count", prev_snapshot_count, step)
+                    writer.add_scalar("WarmupGate/Delta snapshot count", delta_snapshot_count, step)
+                if prev_plateau_passes is not None:
+                    writer.add_scalar("WarmupGate/Previous plateau passes", prev_plateau_passes, step)
+                    writer.add_scalar("WarmupGate/Delta plateau passes", delta_plateau_passes, step)
+
+            if warmup_gate_writer is not None:
+                warmup_gate_writer.writerow((
+                    step,
+                    win_rate,
+                    float(entropy),
+                    snapshot_count,
+                    warmup_plateau_passes,
+                    int(criteria_met),
+                    prev_step,
+                    prev_win_rate,
+                    prev_entropy,
+                    prev_snapshot_count,
+                    prev_plateau_passes,
+                    delta_win_rate,
+                    delta_entropy,
+                    delta_snapshot_count,
+                    delta_plateau_passes,
+                ))
+                warmup_gate_file.flush()
+
+            previous_warmup_eval = (step, win_rate, float(entropy), snapshot_count, warmup_plateau_passes)
+
+            if warmup_plateau_passes >= args.warmup_stop.patience_checks:
+                LOGGER.info(
+                    "Warmup stop criteria satisfied at step %s (win_rate=%.3f, entropy=%.3f, snapshots=%s)",
+                    step,
+                    win_rate,
+                    entropy,
+                    snapshot_count,
+                )
+                return True
+
+            return False
+
+        def step_callback(step: int, current_agent: FootsiesAgentBase) -> bool:
+            periodic_snapshot_callback(step, current_agent)
+            return warmup_stop_callback(step, current_agent)
+
         train_kwargs = {
             "n_episodes": args.episodes,
             "n_timesteps": args.time_steps,
+            "update_interval_steps": args.update_interval_steps,
             "penalize_truncation": args.penalize_truncation,
             "intrinsic_reward_scheme": intrinsic_reward_scheme,
             "progress_bar_kwargs": args.progress_bar_kwargs,
             "skip_freeze": args.skip_freeze,
             "initial_seed": args.seed,
+            "step_finished_callback": step_callback,
         }
 
         if args.misc.hogwild:
@@ -786,6 +996,8 @@ def main(args: MainArgs):
             
             finally:
                 close_resources(env, agent)
+                if warmup_gate_file is not None:
+                    warmup_gate_file.close()
                 
     if args.misc.save:
         save_agent(agent, args.agent.name, folder=args.misc.model_folder)

@@ -17,11 +17,15 @@ class MainArgs:
     """Miscellaneous arguments"""
     env: "EnvArgs" = field(default_factory=lambda: EnvArgs())
     """Environment arguments"""
+    warmup_stop: "WarmupStopArgs" = field(default_factory=lambda: WarmupStopArgs())
+    """Automatic warmup stopping criteria"""
 
     episodes: int | None = None
     """Number of episodes. Doesn't work if an SB3 agent is used"""
     time_steps: int | None = None
     """Number of time steps"""
+    update_interval_steps: int = 1
+    """How many environment steps to collect before applying policy updates"""
     penalize_truncation: float | None = None
     """How much to penalize the agent in case the environment is truncated, useful when a time limit is defined for instance. No penalization by default"""
     intrinsic_reward_scheme_: Literal["count", "icm", "rnd", None] = None
@@ -84,6 +88,8 @@ class MiscArgs:
     """Whether the agent is loaded from disk before training"""
     model_folder: str = "saved"
     """Root folder for loading/saving agent checkpoints"""
+    snapshot_publish_interval_steps: int = 0
+    """If > 0, publish intermediate snapshots every N training steps"""
     
     log_tensorboard: bool = True
     """Whether the agent is logged (Tensorboard logs)"""
@@ -295,6 +301,30 @@ class SharedPoolArgs:
     """Optional RNG seed for deterministic opponent sampling"""
     require_snapshots: bool = True
     """Whether to error if no compatible snapshots are discovered"""
+
+
+@dataclass
+class WarmupStopArgs:
+    enabled: bool = False
+    """Enable automatic stopping once warmup metrics plateau"""
+    min_steps: int = 250_000
+    """Minimum number of environment steps before warmup can stop"""
+    max_steps: int = 600_000
+    """Hard stop for warmup, regardless of metric plateau"""
+    win_rate_threshold: float = 0.75
+    """Minimum rolling win rate required before warmup can stop"""
+    win_rate_plateau_delta: float = 0.02
+    """Maximum spread in recent win-rate windows considered a plateau"""
+    entropy_plateau_delta: float = 0.02
+    """Maximum spread in recent entropy windows considered a plateau"""
+    entropy_floor: float = 0.15
+    """Minimum acceptable normalized policy entropy at warmup exit"""
+    history_windows: int = 25
+    """How many logged metric windows are used to detect plateau"""
+    patience_checks: int = 3
+    """How many consecutive plateau checks must pass before stopping"""
+    snapshot_count_min: int = 20
+    """Minimum number of published snapshots required before warmup can stop"""
 
 
 @dataclass
