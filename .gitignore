@@ -1,0 +1,16 @@
+venv
+__pycache__
+sandbox
+runs
+saved
+logs
+/tezt*
+/runs_*
+/saved_*
+/rps/plots
+*.log
+*.prof
+
+# VS Code
+.vscode
+*.code-workspace
