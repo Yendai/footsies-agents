@@ -9,10 +9,21 @@ import datetime
 import random
 import re
 import csv
+import shutil
 from gymnasium import Env, Wrapper
-from gymnasium.wrappers.flatten_observation import FlattenObservation
+try:
+    # Newer gymnasium versions expose wrappers at gymnasium.wrappers.
+    from gymnasium.wrappers import FlattenObservation
+except ImportError:
+    # Older versions keep per-wrapper modules.
+    from gymnasium.wrappers.flatten_observation import FlattenObservation
 from gymnasium.wrappers.transform_observation import TransformObservation
-from gymnasium.wrappers.time_limit import TimeLimit
+try:
+    # Newer gymnasium versions expose wrappers at gymnasium.wrappers.
+    from gymnasium.wrappers import TimeLimit
+except ImportError:
+    # Older versions keep per-wrapper modules.
+    from gymnasium.wrappers.time_limit import TimeLimit
 from agents.wrappers import FootsiesSimpleActions, FootsiesEncourageAdvance, FootsiesPhasicMoveProgress, AppendSimpleHistoryWrapper
 from footsies_gym.envs.footsies import FootsiesEnv
 from footsies_gym.envs.exceptions import FootsiesGameClosedError
@@ -37,7 +48,7 @@ from opponents.shared_pool import SharedPoolOpponentManager
 from distributed.bridge_loader import SnapshotLoaderConfig, bootstrap_footsies_gym, create_snapshot_opponent_loader
 from distributed.opponent_pool import SharedOpponentPool
 from intrinsic.base import IntrinsicRewardScheme
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from stable_baselines3.common.callbacks import BaseCallback
 from collections import deque
 from gymnasium.spaces import Discrete
@@ -47,6 +58,13 @@ from agents.wrappers import OpponentManagerWrapper
 
 LOGGER = logging.getLogger("main")
 _STEP_REGEX = re.compile(r"(?:step|updates?)[_-]?(\d+)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class CheckpointEvalRecord:
+    name: str
+    step: int
+    eval_win_rate: float
 
 
 def import_sb3(model: str, env: Env, parameters: dict) -> BaseAlgorithm:
@@ -732,6 +750,7 @@ def main(args: MainArgs):
                 logging_callback = WinRateCallback(
                     log_frequency=args.misc.log_frequency,
                     log_dir=log_dir,
+                    last=args.misc.win_rate_over_last_games,
                     start_step=args.misc.log_step_start,
                 )
             else:
@@ -769,6 +788,13 @@ def main(args: MainArgs):
         previous_warmup_eval: tuple[int, float, float, int, int] | None = None
         warmup_gate_file = None
         warmup_gate_writer = None
+        reset_log_file = None
+        reset_log_writer = None
+        snapshots_published = 0
+        reset_count = 0
+        consecutive_collapses = 0
+        recent_checkpoint_pool: deque[CheckpointEvalRecord] = deque([], maxlen=max(1, args.stochastic_reset.recent_pool_size))
+        elite_checkpoint_pool: list[CheckpointEvalRecord] = []
 
         if args.warmup_stop.enabled:
             os.makedirs(log_dir, exist_ok=True)
@@ -792,6 +818,172 @@ def main(args: MainArgs):
                 "delta_plateau_passes",
             ))
 
+        if args.stochastic_reset.enabled:
+            os.makedirs(log_dir, exist_ok=True)
+            reset_log_file = open(os.path.join(log_dir, "stochastic_reset.csv"), "wt", newline="")
+            reset_log_writer = csv.writer(reset_log_file, dialect="unix", quoting=csv.QUOTE_MINIMAL)
+            reset_log_writer.writerow((
+                "step",
+                "snapshot_name",
+                "current_eval_win_rate",
+                "best_elite_win_rate",
+                "collapse_gap",
+                "collapse",
+                "consecutive_collapses",
+                "recent_sample_probability",
+                "sample_source",
+                "selected_checkpoint",
+                "loaded",
+                "reset_count",
+            ))
+
+        def evaluate_reset_metric(current_agent: FootsiesAgentBase) -> float | None:
+            if isinstance(current_agent, TrainingLoggerWrapper):
+                return float(current_agent.win_rate)
+            return None
+
+        def upsert_elite(record: CheckpointEvalRecord):
+            nonlocal elite_checkpoint_pool
+
+            elite_checkpoint_pool = [r for r in elite_checkpoint_pool if r.name != record.name]
+            elite_checkpoint_pool.append(record)
+            elite_checkpoint_pool.sort(key=lambda r: r.eval_win_rate, reverse=True)
+            elite_checkpoint_pool = elite_checkpoint_pool[:max(1, args.stochastic_reset.elite_pool_size)]
+
+        def sample_reset_checkpoint(current_reset_count: int, collapse_gap: float, current_snapshot_name: str, consecutive_collapse_count: int) -> tuple[CheckpointEvalRecord | None, str, float]:
+            recent_records = list(recent_checkpoint_pool)
+            if args.stochastic_reset.exclude_current_from_recent:
+                recent_records = [record for record in recent_records if record.name != current_snapshot_name]
+
+            elite_records = elite_checkpoint_pool
+            p_recent = max(
+                args.stochastic_reset.recent_prob_floor,
+                args.stochastic_reset.recent_prob_start - args.stochastic_reset.recent_prob_decay_per_reset * current_reset_count,
+            )
+
+            if collapse_gap >= args.stochastic_reset.severe_gap_threshold:
+                p_recent = min(p_recent, args.stochastic_reset.severe_recent_prob_cap)
+
+            if consecutive_collapse_count >= args.stochastic_reset.consecutive_collapse_trigger:
+                p_recent = min(p_recent, args.stochastic_reset.consecutive_recent_prob_cap)
+
+            if not recent_records and not elite_records:
+                return None, "none", p_recent
+
+            choose_recent = random.random() < p_recent
+            if choose_recent and recent_records:
+                # Linearly favor newer snapshots while keeping support over the whole recent pool.
+                weights = list(range(1, len(recent_records) + 1))
+                return random.choices(recent_records, weights=weights, k=1)[0], "recent", p_recent
+
+            if elite_records:
+                return random.choice(elite_records), "elite", p_recent
+
+            weights = list(range(1, len(recent_records) + 1))
+            return random.choices(recent_records, weights=weights, k=1)[0], "recent-fallback", p_recent
+
+        def prune_non_pool_snapshots():
+            keep_names = {record.name for record in recent_checkpoint_pool}
+            keep_names.update(record.name for record in elite_checkpoint_pool)
+
+            snapshot_prefix = f"{args.agent.name}_step_"
+            if not os.path.isdir(args.misc.model_folder):
+                return
+
+            for entry in os.listdir(args.misc.model_folder):
+                if not entry.startswith(snapshot_prefix):
+                    continue
+                if entry in keep_names:
+                    continue
+
+                entry_path = os.path.join(args.misc.model_folder, entry)
+                if os.path.isdir(entry_path):
+                    shutil.rmtree(entry_path, ignore_errors=True)
+                    LOGGER.info("Pruned snapshot '%s' because it is outside recent/elite pools", entry)
+
+        def maybe_apply_stochastic_reset(step: int, current_agent: FootsiesAgentBase, snapshot_name: str):
+            nonlocal snapshots_published
+            nonlocal reset_count
+            nonlocal consecutive_collapses
+
+            if not args.stochastic_reset.enabled:
+                return
+
+            current_eval_win_rate = evaluate_reset_metric(current_agent)
+            if current_eval_win_rate is None:
+                LOGGER.warning("Stochastic reset requires TrainingLoggerWrapper win rate metric; skipping")
+                return
+
+            snapshots_published += 1
+            record = CheckpointEvalRecord(
+                name=snapshot_name,
+                step=step,
+                eval_win_rate=current_eval_win_rate,
+            )
+            recent_checkpoint_pool.append(record)
+            upsert_elite(record)
+
+            if snapshots_published % max(1, args.stochastic_reset.eval_interval_snapshots) != 0:
+                return
+
+            best_elite_win_rate = max((r.eval_win_rate for r in elite_checkpoint_pool), default=current_eval_win_rate)
+            collapse_gap = best_elite_win_rate - current_eval_win_rate
+            collapse = collapse_gap > args.stochastic_reset.collapse_margin
+            consecutive_collapses = (consecutive_collapses + 1) if collapse else 0
+
+            sample_source = "none"
+            selected_checkpoint_name = ""
+            loaded = False
+            selected_record = None
+            p_recent = max(
+                args.stochastic_reset.recent_prob_floor,
+                args.stochastic_reset.recent_prob_start - args.stochastic_reset.recent_prob_decay_per_reset * reset_count,
+            )
+
+            if collapse:
+                selected_record, sample_source, p_recent = sample_reset_checkpoint(
+                    current_reset_count=reset_count,
+                    collapse_gap=collapse_gap,
+                    current_snapshot_name=snapshot_name,
+                    consecutive_collapse_count=consecutive_collapses,
+                )
+                if selected_record is not None:
+                    selected_checkpoint_name = selected_record.name
+                    loaded = load_agent(current_agent, selected_record.name, folder=args.misc.model_folder)
+                    if loaded:
+                        reset_count += 1
+                        if isinstance(current_agent, TrainingLoggerWrapper):
+                            current_agent.recent_wins.clear()
+                            current_agent.agent.reset()
+                        LOGGER.warning(
+                            "Stochastic reset fired at step %s: current_eval=%.3f best_elite=%.3f loaded='%s' source=%s resets=%s",
+                            step,
+                            current_eval_win_rate,
+                            best_elite_win_rate,
+                            selected_checkpoint_name,
+                            sample_source,
+                            reset_count,
+                        )
+
+            if reset_log_writer is not None:
+                reset_log_writer.writerow((
+                    step,
+                    snapshot_name,
+                    current_eval_win_rate,
+                    best_elite_win_rate,
+                    collapse_gap,
+                    int(collapse),
+                    consecutive_collapses,
+                    p_recent,
+                    sample_source,
+                    selected_checkpoint_name,
+                    int(loaded),
+                    reset_count,
+                ))
+                reset_log_file.flush()
+
+            prune_non_pool_snapshots()
+
         def periodic_snapshot_callback(step: int, current_agent: FootsiesAgentBase):
             nonlocal last_snapshot_step
 
@@ -806,6 +998,7 @@ def main(args: MainArgs):
             save_agent_parameters(args.agent.kwargs, snapshot_name, folder=args.misc.model_folder)
             last_snapshot_step = step
             LOGGER.info("Published periodic snapshot '%s' at step %s", snapshot_name, step)
+            maybe_apply_stochastic_reset(step, current_agent, snapshot_name)
 
         def warmup_stop_callback(step: int, current_agent: FootsiesAgentBase) -> bool:
             nonlocal warmup_plateau_passes
@@ -998,6 +1191,8 @@ def main(args: MainArgs):
                 close_resources(env, agent)
                 if warmup_gate_file is not None:
                     warmup_gate_file.close()
+                if reset_log_file is not None:
+                    reset_log_file.close()
                 
     if args.misc.save:
         save_agent(agent, args.agent.name, folder=args.misc.model_folder)

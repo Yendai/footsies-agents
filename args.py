@@ -19,6 +19,8 @@ class MainArgs:
     """Environment arguments"""
     warmup_stop: "WarmupStopArgs" = field(default_factory=lambda: WarmupStopArgs())
     """Automatic warmup stopping criteria"""
+    stochastic_reset: "StochasticResetArgs" = field(default_factory=lambda: StochasticResetArgs())
+    """Periodic checkpoint-pool stochastic reset policy"""
 
     episodes: int | None = None
     """Number of episodes. Doesn't work if an SB3 agent is used"""
@@ -99,6 +101,8 @@ class MiscArgs:
     """Whether to write standard logs to a file"""
     log_frequency: int = 2000
     """Number of time steps between each Tensorboard log"""
+    win_rate_over_last_games: int = 100
+    """Number of completed episodes used to compute rolling win rate"""
     log_test_states_number: int = 5000
     """Number of test states to use when evaluating some metrics for Tensorboard logging"""
     log_step_start: int = 0
@@ -325,6 +329,36 @@ class WarmupStopArgs:
     """How many consecutive plateau checks must pass before stopping"""
     snapshot_count_min: int = 20
     """Minimum number of published snapshots required before warmup can stop"""
+
+
+@dataclass
+class StochasticResetArgs:
+    enabled: bool = False
+    """Enable conditional stochastic resets from checkpoint pools"""
+    recent_pool_size: int = 5
+    """Number of latest checkpoints kept in the recency-weighted pool"""
+    elite_pool_size: int = 3
+    """Number of best checkpoints kept in the elite pool"""
+    eval_interval_snapshots: int = 10
+    """How many published checkpoints between collapse checks"""
+    collapse_margin: float = 0.08
+    """Reset when current eval win rate is below best elite by more than this margin"""
+    recent_prob_start: float = 0.8
+    """Initial probability of sampling resets from the recent pool"""
+    recent_prob_floor: float = 0.5
+    """Lower bound on recent-pool reset sampling probability"""
+    recent_prob_decay_per_reset: float = 0.006
+    """Linear decay on recent-pool sampling probability per actual reset"""
+    severe_gap_threshold: float = 0.12
+    """If collapse gap exceeds this, cap recent-pool probability to favor elite recovery"""
+    severe_recent_prob_cap: float = 0.25
+    """Upper bound on recent-pool probability during severe collapses"""
+    consecutive_collapse_trigger: int = 2
+    """Number of consecutive collapse checks before extra elite bias is applied"""
+    consecutive_recent_prob_cap: float = 0.4
+    """Upper bound on recent-pool probability after repeated collapses"""
+    exclude_current_from_recent: bool = True
+    """Avoid selecting the just-saved checkpoint as a reset target"""
 
 
 @dataclass
