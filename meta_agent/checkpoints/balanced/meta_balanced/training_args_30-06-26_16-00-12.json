@@ -1,0 +1,119 @@
+{
+    "agent": {
+        "model": "to",
+        "kwargs": {},
+        "name_": "meta_balanced",
+        "is_sb3": false,
+        "post_process_init": true
+    },
+    "misc": {
+        "save": true,
+        "load": false,
+        "model_folder": "meta_agent/checkpoints/balanced",
+        "snapshot_publish_interval_steps": 10240,
+        "log_tensorboard": true,
+        "log_base_folder": "meta_agent/runs/balanced",
+        "log_file": true,
+        "log_frequency": 2000,
+        "log_test_states_number": 5000,
+        "log_step_start": 0,
+        "log_episode_start": 0,
+        "log_file_level_": "info",
+        "log_stdout_level_": "info",
+        "hogwild": false,
+        "hogwild_cpus": null,
+        "hogwild_n_workers": 6
+    },
+    "env": {
+        "diayn": {
+            "enabled": false,
+            "skill_dim": 5,
+            "include_baseline": true,
+            "discriminator_learning_rate": 0.001,
+            "discriminator_hidden_layer_sizes": [
+                32
+            ],
+            "discriminator_hidden_layer_activation_": "ReLU"
+        },
+        "self_play": {
+            "enabled": false,
+            "max_opponents": 10,
+            "snapshot_interval": 2000,
+            "switch_interval": 100,
+            "mix_bot": 1,
+            "add_curriculum_opps": false,
+            "evaluate_every": null
+        },
+        "curriculum": {
+            "enabled": false,
+            "win_rate_threshold": 0.7,
+            "win_rate_over_episodes": 100,
+            "episode_threshold": null
+        },
+        "shared_pool": {
+            "enabled": false,
+            "footsies_project_root": "C:/Users/Tendai/Footsies-RL-Agent",
+            "snapshot_roots": {
+                "aggressive": "meta_agent/checkpoints/aggressive",
+                "balanced": "meta_agent/checkpoints/balanced",
+                "defensive": "meta_agent/checkpoints/defensive"
+            },
+            "default_model": null,
+            "recent_k_per_style": 5,
+            "recent_prob_start": 0.8,
+            "recent_prob_end": 0.1,
+            "anneal_steps": 1000000,
+            "initial_global_step": 0,
+            "seed": null,
+            "require_snapshots": true
+        },
+        "name": "FOOTSIES",
+        "kwargs": {
+            "game_path": "C:/Users/Tendai/Footsies-RL-Agent/Build/FOOTSIES.exe",
+            "sync_mode": "synced_non_blocking",
+            "dense_reward": true,
+            "game_port": 11000,
+            "opponent_port": 11001,
+            "remote_control_port": 11002
+        },
+        "wrapper_time_limit": 5940,
+        "footsies_wrapper_norm": true,
+        "footsies_wrapper_norm_guard": true,
+        "footsies_wrapper_acd": false,
+        "footsies_wrapper_simple": {
+            "enabled": true,
+            "allow_agent_special_moves": false,
+            "assumed_agent_action_on_nonactionable": "last",
+            "assumed_opponent_action_on_nonactionable": "last"
+        },
+        "footsies_wrapper_fs": false,
+        "footsies_wrapper_adv": false,
+        "footsies_wrapper_phasic": false,
+        "footsies_wrapper_history": null,
+        "torch": true
+    },
+    "warmup_stop": {
+        "enabled": true,
+        "min_steps": 250000,
+        "max_steps": 600000,
+        "win_rate_threshold": 0.75,
+        "win_rate_plateau_delta": 0.02,
+        "entropy_plateau_delta": 0.02,
+        "entropy_floor": 0.15,
+        "history_windows": 25,
+        "patience_checks": 3,
+        "snapshot_count_min": 20
+    },
+    "episodes": null,
+    "time_steps": null,
+    "update_interval_steps": 2048,
+    "penalize_truncation": -0.1,
+    "intrinsic_reward_scheme_": null,
+    "skip_freeze": true,
+    "seed": 0,
+    "threads": null,
+    "against_self": false,
+    "raise_game_closed": false,
+    "progress_bar_kwargs": {},
+    "post_process_init": true
+}
