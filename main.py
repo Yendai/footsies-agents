@@ -10,6 +10,7 @@ import random
 import re
 import csv
 import shutil
+import statistics
 from gymnasium import Env, Wrapper
 try:
     # Newer gymnasium versions expose wrappers at gymnasium.wrappers.
@@ -24,7 +25,7 @@ try:
 except ImportError:
     # Older versions keep per-wrapper modules.
     from gymnasium.wrappers.time_limit import TimeLimit
-from agents.wrappers import FootsiesSimpleActions, FootsiesEncourageAdvance, FootsiesPhasicMoveProgress, AppendSimpleHistoryWrapper
+from agents.wrappers import FootsiesSimpleActions, FootsiesEncourageAdvance, FootsiesPhasicMoveProgress, AppendSimpleHistoryWrapper, AggressiveRewardShapingWrapper, DefensiveRewardShapingWrapper
 from footsies_gym.envs.footsies import FootsiesEnv
 from footsies_gym.envs.exceptions import FootsiesGameClosedError
 from footsies_gym.wrappers.normalization import FootsiesNormalized
@@ -47,6 +48,7 @@ from opponents.base import OpponentManager
 from opponents.shared_pool import SharedPoolOpponentManager
 from distributed.bridge_loader import SnapshotLoaderConfig, bootstrap_footsies_gym, create_snapshot_opponent_loader
 from distributed.opponent_pool import SharedOpponentPool
+from opponents.meta_counter import MetaCounterOpponent, MetaCounterOpponentManager, latest_checkpoint_dir, snapshot_for_path
 from intrinsic.base import IntrinsicRewardScheme
 from dataclasses import asdict, dataclass
 from stable_baselines3.common.callbacks import BaseCallback
@@ -413,6 +415,46 @@ def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent:
                 log_dir=log_dir,
             )
 
+        if args.aggressive_reward.enabled:
+            env = AggressiveRewardShapingWrapper(
+                env,
+                activation_mode=args.aggressive_reward.activation_mode,
+                target_style=args.aggressive_reward.target_style,
+                reward_distance_closed=args.aggressive_reward.reward_distance_closed,
+                reward_block=args.aggressive_reward.reward_block,
+                reward_pressure=args.aggressive_reward.reward_pressure,
+                reward_hit=args.aggressive_reward.reward_hit,
+                reward_position_advantage=args.aggressive_reward.reward_position_advantage,
+                penalty_corner=args.aggressive_reward.penalty_corner,
+                penalty_excessive_distance=args.aggressive_reward.penalty_excessive_distance,
+                corner_threshold_ratio=args.aggressive_reward.corner_threshold_ratio,
+                guard_delta_threshold=args.aggressive_reward.guard_delta_threshold,
+                block_move_index=args.aggressive_reward.block_move_index,
+                min_reward_distance=args.aggressive_reward.min_reward_distance,
+                log_dir=log_dir,
+            )
+
+        if args.defensive_reward.enabled:
+            env = DefensiveRewardShapingWrapper(
+                env,
+                activation_mode=args.defensive_reward.activation_mode,
+                target_style=args.defensive_reward.target_style,
+                reward_health_advantage=args.defensive_reward.reward_health_advantage,
+                reward_whiff_punish=args.defensive_reward.reward_whiff_punish,
+                reward_block_punish=args.defensive_reward.reward_block_punish,
+                reward_tight_play=args.defensive_reward.reward_tight_play,
+                reward_survival_vs_aggressive=args.defensive_reward.reward_survival_vs_aggressive,
+                reward_accuracy_episode=args.defensive_reward.reward_accuracy_episode,
+                penalty_low_accuracy_episode=args.defensive_reward.penalty_low_accuracy_episode,
+                penalty_wild_swing=args.defensive_reward.penalty_wild_swing,
+                guard_delta_threshold=args.defensive_reward.guard_delta_threshold,
+                tight_distance_ratio=args.defensive_reward.tight_distance_ratio,
+                punish_window_steps=args.defensive_reward.punish_window_steps,
+                min_attempts_for_accuracy=args.defensive_reward.min_attempts_for_accuracy,
+                accuracy_target=args.defensive_reward.accuracy_target,
+                log_dir=log_dir,
+            )
+
         if args.footsies_wrapper_phasic:
             env = FootsiesPhasicMoveProgress(env)
 
@@ -506,6 +548,8 @@ def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent:
                 recent_k_per_style=args.shared_pool.recent_k_per_style,
                 recent_prob_start=args.shared_pool.recent_prob_start,
                 recent_prob_end=args.shared_pool.recent_prob_end,
+                matchup_prob_start=args.shared_pool.matchup_prob_start,
+                matchup_prob_end=args.shared_pool.matchup_prob_end,
                 anneal_steps=args.shared_pool.anneal_steps,
                 seed=args.shared_pool.seed,
             )
@@ -523,9 +567,47 @@ def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent:
                 pool=pool,
                 loader=loader,
                 initial_global_step=args.shared_pool.initial_global_step,
+                learner_style=args.shared_pool.learner_style,
+                matchup_shift_max=args.shared_pool.matchup_shift_max,
+                matchup_shift_step=args.shared_pool.matchup_shift_step,
             )
 
             LOGGER.info("Activated shared-pool opponents with %s discovered snapshots", discovered)
+
+            env = OpponentManagerWrapper(env, manager)
+
+        elif args.meta_counter.enabled:
+            loader = create_snapshot_opponent_loader(
+                env,
+                config=SnapshotLoaderConfig(
+                    default_model=args.meta_counter.default_model,
+                ),
+            )
+
+            aggressive_checkpoint = args.meta_counter.aggressive_checkpoint or latest_checkpoint_dir(args.meta_counter.aggressive_root)
+            defensive_checkpoint = args.meta_counter.defensive_checkpoint or latest_checkpoint_dir(args.meta_counter.defensive_root)
+
+            aggressive_opponent = loader(snapshot_for_path(aggressive_checkpoint, style="aggressive", snapshot_id=1))
+            defensive_opponent = loader(snapshot_for_path(defensive_checkpoint, style="defensive", snapshot_id=2))
+            if aggressive_opponent is None or defensive_opponent is None:
+                raise ValueError("meta-counter mode failed to load aggressive/defensive opponents")
+
+            meta_counter = MetaCounterOpponent(
+                aggressive=aggressive_opponent,
+                defensive=defensive_opponent,
+                switch_cooldown_steps=args.meta_counter.switch_cooldown_steps,
+                switch_up_threshold=args.meta_counter.switch_up_threshold,
+                switch_down_threshold=args.meta_counter.switch_down_threshold,
+                ema_decay=args.meta_counter.ema_decay,
+                guard_delta_threshold=args.meta_counter.guard_delta_threshold,
+            )
+            manager = MetaCounterOpponentManager(meta_counter)
+
+            LOGGER.info(
+                "Activated meta-counter opponents with aggressive='%s' defensive='%s'",
+                aggressive_checkpoint,
+                defensive_checkpoint,
+            )
 
             env = OpponentManagerWrapper(env, manager)
 
@@ -793,6 +875,9 @@ def main(args: MainArgs):
         snapshots_published = 0
         reset_count = 0
         consecutive_collapses = 0
+        session_best_eval_win_rate = float("-inf")
+        eval_win_rate_history: deque[float] = deque([], maxlen=max(2, args.stochastic_reset.instability_history_checks))
+        last_curriculum_opponent_idx: int | None = None
         recent_checkpoint_pool: deque[CheckpointEvalRecord] = deque([], maxlen=max(1, args.stochastic_reset.recent_pool_size))
         elite_checkpoint_pool: list[CheckpointEvalRecord] = []
 
@@ -826,16 +911,39 @@ def main(args: MainArgs):
                 "step",
                 "snapshot_name",
                 "current_eval_win_rate",
+                "session_best_eval_win_rate",
+                "normalized_drawdown",
+                "local_win_rate_change",
+                "instability_std",
                 "best_elite_win_rate",
                 "collapse_gap",
+                "trigger_count",
+                "severe_trigger_count",
+                "reset_tier",
                 "collapse",
                 "consecutive_collapses",
+                "curriculum_opponent_idx",
+                "curriculum_opponent_episodes",
                 "recent_sample_probability",
                 "sample_source",
                 "selected_checkpoint",
                 "loaded",
                 "reset_count",
             ))
+
+        def current_curriculum_state() -> tuple[int | None, int | None, bool]:
+            try:
+                manager = extract_opponent_manager(env)
+            except ValueError:
+                return None, None, False
+
+            if not isinstance(manager, CurriculumManager):
+                return None, None, False
+
+            opponent_idx = manager.current_opponent_idx
+            opponent_episodes = manager.current_opponent_episodes
+            in_grace = opponent_episodes < args.stochastic_reset.curriculum_grace_episodes
+            return opponent_idx, opponent_episodes, in_grace
 
         def evaluate_reset_metric(current_agent: FootsiesAgentBase) -> float | None:
             if isinstance(current_agent, TrainingLoggerWrapper):
@@ -905,6 +1013,8 @@ def main(args: MainArgs):
             nonlocal snapshots_published
             nonlocal reset_count
             nonlocal consecutive_collapses
+            nonlocal session_best_eval_win_rate
+            nonlocal last_curriculum_opponent_idx
 
             if not args.stochastic_reset.enabled:
                 return
@@ -913,6 +1023,18 @@ def main(args: MainArgs):
             if current_eval_win_rate is None:
                 LOGGER.warning("Stochastic reset requires TrainingLoggerWrapper win rate metric; skipping")
                 return
+
+            session_best_eval_win_rate = max(session_best_eval_win_rate, current_eval_win_rate)
+            previous_eval_win_rate = eval_win_rate_history[-1] if eval_win_rate_history else current_eval_win_rate
+            local_win_rate_change = current_eval_win_rate - previous_eval_win_rate
+            eval_win_rate_history.append(current_eval_win_rate)
+            instability_std = statistics.pstdev(eval_win_rate_history) if len(eval_win_rate_history) >= 2 else 0.0
+            normalized_drawdown = 0.0 if session_best_eval_win_rate <= 0 else max(0.0, (session_best_eval_win_rate - current_eval_win_rate) / session_best_eval_win_rate)
+
+            curriculum_opponent_idx, curriculum_opponent_episodes, curriculum_in_grace = current_curriculum_state()
+            curriculum_recent_switch = curriculum_opponent_idx is not None and curriculum_opponent_idx != last_curriculum_opponent_idx
+            if curriculum_opponent_idx is not None:
+                last_curriculum_opponent_idx = curriculum_opponent_idx
 
             snapshots_published += 1
             record = CheckpointEvalRecord(
@@ -928,8 +1050,30 @@ def main(args: MainArgs):
 
             best_elite_win_rate = max((r.eval_win_rate for r in elite_checkpoint_pool), default=current_eval_win_rate)
             collapse_gap = best_elite_win_rate - current_eval_win_rate
-            collapse = collapse_gap > args.stochastic_reset.collapse_margin
+            drawdown_triggered = normalized_drawdown >= args.stochastic_reset.normalized_drawdown_trigger
+            local_drop_triggered = local_win_rate_change <= -args.stochastic_reset.local_drop_trigger
+            instability_triggered = instability_std >= args.stochastic_reset.instability_threshold
+            severe_drawdown_triggered = normalized_drawdown >= args.stochastic_reset.severe_drawdown_trigger
+            severe_local_drop_triggered = local_win_rate_change <= -args.stochastic_reset.severe_local_drop_trigger
+            severe_instability_triggered = instability_std >= (args.stochastic_reset.instability_threshold * args.stochastic_reset.severe_instability_multiplier)
+            trigger_count = sum((drawdown_triggered, local_drop_triggered, instability_triggered))
+            severe_trigger_count = sum((severe_drawdown_triggered, severe_local_drop_triggered, severe_instability_triggered))
+            collapse = (
+                len(eval_win_rate_history) >= args.stochastic_reset.min_eval_checks_before_reset
+                and not curriculum_recent_switch
+                and not curriculum_in_grace
+                and trigger_count >= 1
+            )
             consecutive_collapses = (consecutive_collapses + 1) if collapse else 0
+
+            reset_tier = 0
+            if collapse:
+                if severe_trigger_count >= args.stochastic_reset.tier3_severe_trigger_count:
+                    reset_tier = 3
+                elif severe_trigger_count >= 1 or trigger_count >= args.stochastic_reset.tier2_trigger_count or consecutive_collapses >= args.stochastic_reset.consecutive_collapse_trigger:
+                    reset_tier = 2
+                else:
+                    reset_tier = 1
 
             sample_source = "none"
             selected_checkpoint_name = ""
@@ -947,6 +1091,11 @@ def main(args: MainArgs):
                     current_snapshot_name=snapshot_name,
                     consecutive_collapse_count=consecutive_collapses,
                 )
+                if reset_tier >= 2:
+                    p_recent = min(p_recent, args.stochastic_reset.severe_recent_prob_cap)
+                    if elite_checkpoint_pool and (reset_tier >= 3 or severe_trigger_count >= 1):
+                        sample_source = "elite"
+                        selected_record = random.choice(elite_checkpoint_pool)
                 if selected_record is not None:
                     selected_checkpoint_name = selected_record.name
                     loaded = load_agent(current_agent, selected_record.name, folder=args.misc.model_folder)
@@ -970,10 +1119,19 @@ def main(args: MainArgs):
                     step,
                     snapshot_name,
                     current_eval_win_rate,
+                    session_best_eval_win_rate,
+                    normalized_drawdown,
+                    local_win_rate_change,
+                    instability_std,
                     best_elite_win_rate,
                     collapse_gap,
+                    trigger_count,
+                    severe_trigger_count,
+                    reset_tier,
                     int(collapse),
                     consecutive_collapses,
+                    curriculum_opponent_idx,
+                    curriculum_opponent_episodes,
                     p_recent,
                     sample_source,
                     selected_checkpoint_name,

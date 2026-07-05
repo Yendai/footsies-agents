@@ -171,6 +171,8 @@ class EnvArgs:
     """Arguments for curriculum learning"""
     shared_pool: "SharedPoolArgs" = field(default_factory=lambda: SharedPoolArgs())
     """Arguments for shared-pool opponent sampling"""
+    meta_counter: "MetaCounterArgs" = field(default_factory=lambda: MetaCounterArgs())
+    """Arguments for adaptive meta-counter opponent manager"""
 
     name: str = "FOOTSIES"
     """Gymnasium environment to use. The special value 'FOOTSIES' instantiates the FOOTSIES environment"""
@@ -193,9 +195,12 @@ class EnvArgs:
     """Use the Encourage Advance wrapper for FOOTSIES"""
     footsies_wrapper_phasic: bool = False
     """Use the Phasic Move Progress wrapper for FOOTSIES"""
+    aggressive_reward: "AggressiveRewardArgs" = field(default_factory=lambda: AggressiveRewardArgs())
+    """Arguments for aggressive reward shaping"""
+    defensive_reward: "DefensiveRewardArgs" = field(default_factory=lambda: DefensiveRewardArgs())
+    """Arguments for defensive reward shaping"""
     footsies_wrapper_history: Dict[str, int | float | bool | str] | None = None
     """Use the Simple History wrapper for FOOTSIES, if not `None`. This specifies the arguments that should be passed to the wrapper (`p{1,2}`, `p{1,2}_n` and `p{1,2}_distinct`)"""
-    
     torch: bool = True
     """Whether to transform environment observations to torch tensors"""
 
@@ -204,9 +209,13 @@ class EnvArgs:
             self.self_play.enabled,
             self.curriculum.enabled,
             self.shared_pool.enabled,
+            self.meta_counter.enabled,
         ))
         if enabled_opponent_managers > 1:
-            raise ValueError("only one opponent-manager mode can be enabled at a time: self-play, curriculum, or shared-pool")
+            raise ValueError("only one opponent-manager mode can be enabled at a time: self-play, curriculum, shared-pool, or meta-counter")
+
+        if self.aggressive_reward.enabled and self.defensive_reward.enabled:
+            raise ValueError("aggressive_reward and defensive_reward cannot be enabled simultaneously")
 
     @property
     def is_footsies(self) -> bool:
@@ -224,6 +233,77 @@ class FootsiesSimpleActionsArgs:
     """Which action to assume of the agent when they cannot act"""
     assumed_opponent_action_on_nonactionable: Literal["last", "none", "stand"] = "last"
     """Which action to assume of the opponent when they cannot act"""
+
+
+@dataclass
+class AggressiveRewardArgs:
+    enabled: bool = False
+    """Enable aggressive reward shaping wrapper"""
+    activation_mode: Literal["always", "style_aggressive"] = "style_aggressive"
+    """How shaping is activated: always, or only when opponent style is aggressive"""
+    target_style: str = "aggressive"
+    """Opponent style string that activates shaping when activation mode is style-based"""
+
+    reward_distance_closed: float = 0.01
+    """Reward for closing distance toward opponent"""
+    reward_block: float = 0.015
+    """Reward for successful block action"""
+    reward_pressure: float = 0.012
+    """Reward for pushing opponent back (pressure)"""
+    reward_hit: float = 0.025
+    """Reward for landing hit on opponent"""
+    reward_position_advantage: float = 0.005
+    """Small reward for maintaining close range advantage"""
+    penalty_corner: float = -0.02
+    """Severe penalty for being cornered"""
+    penalty_excessive_distance: float = -0.008
+    """Penalty for backing away when not in corner"""
+    corner_threshold_ratio: float = 0.6
+    """Fraction of round-start distance used to define own-corner threshold"""
+    guard_delta_threshold: float = 1e-6
+    """Minimum opponent guard decrease to register contact"""
+    block_move_index: int = 6
+    """Move index for block action"""
+    min_reward_distance: float = 0.5
+    """Minimum distance to reward closing toward"""
+
+
+@dataclass
+class DefensiveRewardArgs:
+    enabled: bool = False
+    """Enable defensive reward shaping wrapper"""
+    activation_mode: Literal["always", "style_aggressive"] = "always"
+    """How shaping is activated: always, or only when opponent style is aggressive"""
+    target_style: str = "aggressive"
+    """Opponent style string that marks aggressive opponents"""
+
+    reward_health_advantage: float = 0.01
+    """Per-step reward scaled by current guard advantage (p1_guard - p2_guard)"""
+    reward_whiff_punish: float = 0.03
+    """Reward for landing a hit while the opponent is in recovery"""
+    reward_block_punish: float = 0.025
+    """Reward for landing a hit shortly after successfully blocking"""
+    reward_tight_play: float = 0.004
+    """Per-step reward for maintaining tight spacing"""
+    reward_survival_vs_aggressive: float = 0.001
+    """Per-step reward for extending rounds while not behind against aggressive opponents"""
+    reward_accuracy_episode: float = 0.06
+    """Episode-end reward scale when hit accuracy is above target"""
+    penalty_low_accuracy_episode: float = -0.04
+    """Episode-end penalty scale when hit accuracy is below target"""
+    penalty_wild_swing: float = -0.008
+    """Penalty for low-discipline attack attempts that miss"""
+
+    guard_delta_threshold: float = 1e-6
+    """Minimum guard decrease to register contact"""
+    tight_distance_ratio: float = 0.72
+    """Fraction of round-start distance used to define tight defensive spacing"""
+    punish_window_steps: int = 40
+    """How long (in steps) a post-block punish window remains open"""
+    min_attempts_for_accuracy: int = 6
+    """Minimum number of attacks in an episode before accuracy reward is applied"""
+    accuracy_target: float = 0.55
+    """Target hit accuracy used for episode-end bonus/penalty"""
 
 
 @dataclass
@@ -285,10 +365,11 @@ class SharedPoolArgs:
     """Local Footsies-RL-Agent root. If provided, footsies_gym will be imported from source."""
     snapshot_roots: Dict[str, int | float | bool | str] = field(default_factory=lambda: {
         "aggressive": "meta_agent/checkpoints/aggressive",
-        "balanced": "meta_agent/checkpoints/balanced",
         "defensive": "meta_agent/checkpoints/defensive",
     })
     """Mapping style -> snapshot root folder to scan for saved checkpoints"""
+    learner_style: str | None = None
+    """Optional learner style tag (aggressive/defensive) used for curriculum-aware opponent sampling"""
     default_model: str | None = None
     """Fallback model initializer name if snapshot metadata doesn't include one"""
     recent_k_per_style: int = 5
@@ -297,6 +378,14 @@ class SharedPoolArgs:
     """Initial probability mass assigned to recent checkpoints"""
     recent_prob_end: float = 0.1
     """Final probability mass assigned to recent checkpoints"""
+    matchup_prob_start: float = 0.75
+    """Initial probability of sampling counter-style opponents when learner_style is known"""
+    matchup_prob_end: float = 0.55
+    """Final probability of sampling counter-style opponents when learner_style is known"""
+    matchup_shift_max: float = 0.2
+    """Maximum adaptive offset applied to matchup probability based on episode outcomes"""
+    matchup_shift_step: float = 0.03
+    """Step size for adaptive matchup probability offset updates"""
     anneal_steps: int = 1_000_000
     """Global-step horizon for linear probability annealing"""
     initial_global_step: int = 0
@@ -305,6 +394,32 @@ class SharedPoolArgs:
     """Optional RNG seed for deterministic opponent sampling"""
     require_snapshots: bool = True
     """Whether to error if no compatible snapshots are discovered"""
+
+
+@dataclass
+class MetaCounterArgs:
+    enabled: bool = False
+    """Enable adaptive in-match style countering opponent manager"""
+    aggressive_checkpoint: str | None = None
+    """Optional direct path to aggressive checkpoint folder; if None latest from aggressive_root is used"""
+    defensive_checkpoint: str | None = None
+    """Optional direct path to defensive checkpoint folder; if None latest from defensive_root is used"""
+    aggressive_root: str = "meta_agent/checkpoints/aggressive"
+    """Root folder used to discover latest aggressive checkpoint"""
+    defensive_root: str = "meta_agent/checkpoints/defensive"
+    """Root folder used to discover latest defensive checkpoint"""
+    default_model: str = "to"
+    """Model initializer name used when loading checkpoints"""
+    switch_cooldown_steps: int = 180
+    """Minimum steps between style switches"""
+    switch_up_threshold: float = 0.58
+    """Aggression-score threshold to switch into defensive counter mode"""
+    switch_down_threshold: float = 0.42
+    """Aggression-score threshold to switch into aggressive counter mode"""
+    ema_decay: float = 0.92
+    """EMA decay for online aggression score"""
+    guard_delta_threshold: float = 1e-6
+    """Minimum guard change considered meaningful in the classifier"""
 
 
 @dataclass
@@ -359,6 +474,28 @@ class StochasticResetArgs:
     """Upper bound on recent-pool probability after repeated collapses"""
     exclude_current_from_recent: bool = True
     """Avoid selecting the just-saved checkpoint as a reset target"""
+    min_eval_checks_before_reset: int = 3
+    """Minimum number of reset evaluations before reflex resets are allowed"""
+    normalized_drawdown_trigger: float = 0.15
+    """Trigger resets when normalized drawdown from the session best reaches this threshold"""
+    severe_drawdown_trigger: float = 0.30
+    """Treat collapses as severe when normalized drawdown reaches this threshold"""
+    local_drop_trigger: float = 0.06
+    """Trigger resets when win rate drops by at least this amount since the previous evaluation"""
+    severe_local_drop_trigger: float = 0.12
+    """Treat collapses as severe when local win-rate drop reaches this threshold"""
+    instability_history_checks: int = 3
+    """How many recent reset evaluations to use when estimating instability"""
+    instability_threshold: float = 0.07
+    """Volatility threshold above which performance is considered unstable"""
+    severe_instability_multiplier: float = 2.0
+    """Instability becomes severe when it exceeds this multiple of the base instability threshold"""
+    curriculum_grace_episodes: int = 25
+    """Number of episodes to wait after a curriculum opponent switch before permitting resets"""
+    tier2_trigger_count: int = 2
+    """Upgrade to tier 2 when at least this many independent triggers fire"""
+    tier3_severe_trigger_count: int = 2
+    """Upgrade to tier 3 when at least this many severe triggers fire"""
 
 
 @dataclass

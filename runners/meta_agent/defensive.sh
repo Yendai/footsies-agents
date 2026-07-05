@@ -3,14 +3,40 @@
     --agent.name meta_defensive \
     --misc.model-folder meta_agent/checkpoints/defensive \
     --misc.log-base-folder meta_agent/runs/defensive \
-    --warmup-stop.enabled \
-    --warmup-stop.min-steps 250000 \
-    --warmup-stop.max-steps 600000 \
-    --warmup-stop.win-rate-threshold 0.75 \
-    --warmup-stop.entropy-floor 0.10 \
-    --warmup-stop.history-windows 25 \
-    --warmup-stop.patience-checks 3 \
-    --warmup-stop.snapshot-count-min 20 \
+    --time-steps 1024000 \
+    --update-interval-steps 10240 \
+    --misc.win-rate-over-last-games 100 \
+    --misc.snapshot-publish-interval-steps 20480 \
+    --warmup-stop.no-enabled \
+    --stochastic-reset.enabled \
+    --stochastic-reset.recent-pool-size 5 \
+    --stochastic-reset.elite-pool-size 3 \
+    --stochastic-reset.eval-interval-snapshots 5 \
+    --stochastic-reset.collapse-margin 0.08 \
+    --stochastic-reset.recent-prob-start 0.75 \
+    --stochastic-reset.recent-prob-floor 0.5 \
+    --stochastic-reset.recent-prob-decay-per-reset 0.006 \
+    --stochastic-reset.severe-gap-threshold 0.12 \
+    --stochastic-reset.severe-recent-prob-cap 0.2 \
+    --stochastic-reset.consecutive-collapse-trigger 2 \
+    --stochastic-reset.consecutive-recent-prob-cap 0.4 \
+    --stochastic-reset.exclude-current-from-recent \
+    --env.kwargs dense_reward False \
+    --env.defensive-reward.enabled \
+    --env.defensive-reward.activation-mode always \
+    --env.defensive-reward.target-style aggressive \
+    --env.defensive-reward.reward-health-advantage 0.01 \
+    --env.defensive-reward.reward-whiff-punish 0.03 \
+    --env.defensive-reward.reward-block-punish 0.025 \
+    --env.defensive-reward.reward-tight-play 0.004 \
+    --env.defensive-reward.reward-survival-vs-aggressive 0.001 \
+    --env.defensive-reward.reward-accuracy-episode 0.06 \
+    --env.defensive-reward.penalty-low-accuracy-episode -0.04 \
+    --env.defensive-reward.penalty-wild-swing -0.008 \
+    --env.defensive-reward.tight-distance-ratio 0.72 \
+    --env.defensive-reward.punish-window-steps 40 \
+    --env.defensive-reward.min-attempts-for-accuracy 6 \
+    --env.defensive-reward.accuracy-target 0.55 \
     --penalize-truncation -0.25 \
     --agent.kwargs actor_entropy_coef 0.02 \
     "$@"

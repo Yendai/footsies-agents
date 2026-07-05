@@ -16,6 +16,7 @@ class SharedPoolSelection:
     learner_step: int
     source_bucket: str
     annealed_probability: float
+    matchup_shift: float
 
 
 class SharedPoolOpponentManager(OpponentManager):
@@ -31,6 +32,9 @@ class SharedPoolOpponentManager(OpponentManager):
         loader: Callable[[OpponentSnapshot], Opponent | None],
         global_step_fn: Callable[[], int] | None = None,
         initial_global_step: int = 0,
+        learner_style: str | None = None,
+        matchup_shift_max: float = 0.2,
+        matchup_shift_step: float = 0.03,
     ):
         if initial_global_step < 0:
             raise ValueError("initial_global_step must be >= 0")
@@ -39,6 +43,10 @@ class SharedPoolOpponentManager(OpponentManager):
         self._loader = loader
         self._global_step_fn = global_step_fn
         self._global_step = initial_global_step
+        self._learner_style = learner_style.lower() if isinstance(learner_style, str) else None
+        self._matchup_shift_max = max(0.0, matchup_shift_max)
+        self._matchup_shift_step = max(0.0, matchup_shift_step)
+        self._matchup_shift = 0.0
 
         self._current_opponent: Opponent | None = None
         self._current_selection: SharedPoolSelection | None = None
@@ -47,12 +55,24 @@ class SharedPoolOpponentManager(OpponentManager):
         self._sample_new_opponent()
 
     def update_at_episode(self, game_result: float) -> bool:
-        # game_result is intentionally ignored in this conservative first pass.
+        # Dynamic pressure control: increase counter-style exposure when learner is winning,
+        # reduce pressure slightly while recovering from losses.
+        if game_result > 0.65:
+            self._matchup_shift = min(self._matchup_shift_max, self._matchup_shift + self._matchup_shift_step)
+        elif game_result < 0.35:
+            self._matchup_shift = max(-self._matchup_shift_max, self._matchup_shift - self._matchup_shift_step)
+        else:
+            self._matchup_shift *= 0.9
+
         self._global_step = self._effective_global_step(self._global_step + 1)
         return self._sample_new_opponent()
 
     def _sample_new_opponent(self) -> bool:
-        sampled: OpponentSample = self._pool.sample_opponent(global_step=self._effective_global_step(self._global_step))
+        sampled: OpponentSample = self._pool.sample_opponent(
+            global_step=self._effective_global_step(self._global_step),
+            learner_style=self._learner_style,
+            matchup_shift=self._matchup_shift,
+        )
         loaded = self._loader(sampled.snapshot)
 
         self._current_opponent = loaded
@@ -62,6 +82,7 @@ class SharedPoolOpponentManager(OpponentManager):
             learner_step=sampled.snapshot.learner_step,
             source_bucket=sampled.source_bucket,
             annealed_probability=sampled.annealed_probability,
+            matchup_shift=self._matchup_shift,
         )
         return True
 

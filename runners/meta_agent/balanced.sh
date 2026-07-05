@@ -4,7 +4,7 @@
     --misc.model-folder meta_agent/checkpoints/balanced \
     --misc.log-base-folder meta_agent/runs/balanced \
     --time-steps 1024000 \
-    --update-interval-steps 20480 \
+    --update-interval-steps 10240 \
     --misc.win-rate-over-last-games 100 \
     --misc.snapshot-publish-interval-steps 20480 \
     --warmup-stop.no-enabled \

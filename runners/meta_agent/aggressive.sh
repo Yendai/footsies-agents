@@ -3,15 +3,33 @@
     --agent.name meta_aggressive \
     --misc.model-folder meta_agent/checkpoints/aggressive \
     --misc.log-base-folder meta_agent/runs/aggressive \
-    --warmup-stop.enabled \
-    --warmup-stop.min-steps 250000 \
-    --warmup-stop.max-steps 600000 \
-    --warmup-stop.win-rate-threshold 0.75 \
-    --warmup-stop.entropy-floor 0.12 \
-    --warmup-stop.history-windows 25 \
-    --warmup-stop.patience-checks 3 \
-    --warmup-stop.snapshot-count-min 20 \
-    --env.footsies-wrapper-adv \
-    --env.kwargs dense_reward True \
+    --time-steps 1024000 \
+    --update-interval-steps 10240 \
+    --misc.win-rate-over-last-games 100 \
+    --misc.snapshot-publish-interval-steps 20480 \
+    --warmup-stop.no-enabled \
+    --stochastic-reset.enabled \
+    --stochastic-reset.recent-pool-size 5 \
+    --stochastic-reset.elite-pool-size 3 \
+    --stochastic-reset.eval-interval-snapshots 5 \
+    --stochastic-reset.collapse-margin 0.08 \
+    --stochastic-reset.recent-prob-start 0.75 \
+    --stochastic-reset.recent-prob-floor 0.5 \
+    --stochastic-reset.recent-prob-decay-per-reset 0.006 \
+    --stochastic-reset.severe-gap-threshold 0.12 \
+    --stochastic-reset.severe-recent-prob-cap 0.2 \
+    --stochastic-reset.consecutive-collapse-trigger 2 \
+    --stochastic-reset.consecutive-recent-prob-cap 0.4 \
+    --stochastic-reset.exclude-current-from-recent \
+    --env.kwargs dense_reward False \
+    --env.aggressive-reward.enabled \
+    --env.aggressive-reward.activation-mode always \
+    --env.aggressive-reward.reward-distance-closed 0.01 \
+    --env.aggressive-reward.reward-block 0.015 \
+    --env.aggressive-reward.reward-pressure 0.012 \
+    --env.aggressive-reward.reward-hit 0.025 \
+    --env.aggressive-reward.reward-position-advantage 0.005 \
+    --env.aggressive-reward.penalty-corner -0.02 \
+    --env.aggressive-reward.penalty-excessive-distance -0.008 \
     --penalize-truncation -0.2 \
     "$@"
