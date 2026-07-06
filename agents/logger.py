@@ -341,6 +341,16 @@ class TrainingLoggerWrapper(FootsiesAgentBase, Generic[T]):
         for _, file in self.csv_files.values():
             file.close()
 
+    def evaluate_custom_metric(self, tag: str) -> float | None:
+        """Evaluate a configured custom metric by its exact tag."""
+        for evaluator_tag, evaluator in self.custom_evaluators:
+            if evaluator_tag == tag:
+                return evaluator()
+        for evaluator_tag, evaluator in self.custom_evaluators_over_test_states:
+            if evaluator_tag == tag:
+                return evaluator(self.test_states)
+        return None
+
     @property
     def win_rate(self) -> float:
         return (sum(self.recent_wins) / len(self.recent_wins)) if self.recent_wins else 0.5
