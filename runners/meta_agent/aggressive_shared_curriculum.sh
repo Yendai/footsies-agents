@@ -15,5 +15,6 @@
     --env.shared-pool.matchup-prob-end 0.6 \
     --env.shared-pool.matchup-shift-max 0.2 \
     --env.shared-pool.matchup-shift-step 0.03 \
+    --env.shared-pool.switch-interval-episodes 6 \
     --env.shared-pool.anneal-steps 1024000 \
     "$@"

@@ -570,6 +570,7 @@ def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent:
                 learner_style=args.shared_pool.learner_style,
                 matchup_shift_max=args.shared_pool.matchup_shift_max,
                 matchup_shift_step=args.shared_pool.matchup_shift_step,
+                switch_interval_episodes=args.shared_pool.switch_interval_episodes,
             )
 
             LOGGER.info("Activated shared-pool opponents with %s discovered snapshots", discovered)

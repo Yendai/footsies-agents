@@ -386,6 +386,8 @@ class SharedPoolArgs:
     """Maximum adaptive offset applied to matchup probability based on episode outcomes"""
     matchup_shift_step: float = 0.03
     """Step size for adaptive matchup probability offset updates"""
+    switch_interval_episodes: int = 5
+    """How many episodes to keep the sampled opponent before switching"""
     anneal_steps: int = 1_000_000
     """Global-step horizon for linear probability annealing"""
     initial_global_step: int = 0

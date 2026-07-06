@@ -35,6 +35,7 @@ class SharedPoolOpponentManager(OpponentManager):
         learner_style: str | None = None,
         matchup_shift_max: float = 0.2,
         matchup_shift_step: float = 0.03,
+        switch_interval_episodes: int = 5,
     ):
         if initial_global_step < 0:
             raise ValueError("initial_global_step must be >= 0")
@@ -47,6 +48,11 @@ class SharedPoolOpponentManager(OpponentManager):
         self._matchup_shift_max = max(0.0, matchup_shift_max)
         self._matchup_shift_step = max(0.0, matchup_shift_step)
         self._matchup_shift = 0.0
+        self._switch_interval_episodes = max(1, switch_interval_episodes)
+        self._episodes_since_switch = 0
+
+        # Cache loaded opponents by snapshot id to avoid expensive model reload churn.
+        self._loaded_cache: dict[int, Opponent | None] = {}
 
         self._current_opponent: Opponent | None = None
         self._current_selection: SharedPoolSelection | None = None
@@ -65,7 +71,14 @@ class SharedPoolOpponentManager(OpponentManager):
             self._matchup_shift *= 0.9
 
         self._global_step = self._effective_global_step(self._global_step + 1)
-        return self._sample_new_opponent()
+        self._episodes_since_switch += 1
+        if self._episodes_since_switch < self._switch_interval_episodes:
+            return False
+
+        changed = self._sample_new_opponent()
+        if changed:
+            self._episodes_since_switch = 0
+        return changed
 
     def _sample_new_opponent(self) -> bool:
         sampled: OpponentSample = self._pool.sample_opponent(
@@ -73,7 +86,10 @@ class SharedPoolOpponentManager(OpponentManager):
             learner_style=self._learner_style,
             matchup_shift=self._matchup_shift,
         )
-        loaded = self._loader(sampled.snapshot)
+        loaded = self._loaded_cache.get(sampled.snapshot.snapshot_id)
+        if loaded is None:
+            loaded = self._loader(sampled.snapshot)
+            self._loaded_cache[sampled.snapshot.snapshot_id] = loaded
 
         self._current_opponent = loaded
         self._current_selection = SharedPoolSelection(
