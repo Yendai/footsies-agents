@@ -7,11 +7,25 @@ import logging
 import json
 import datetime
 import random
+import re
+import csv
+import shutil
+import statistics
 from gymnasium import Env, Wrapper
-from gymnasium.wrappers.flatten_observation import FlattenObservation
+try:
+    # Newer gymnasium versions expose wrappers at gymnasium.wrappers.
+    from gymnasium.wrappers import FlattenObservation
+except ImportError:
+    # Older versions keep per-wrapper modules.
+    from gymnasium.wrappers.flatten_observation import FlattenObservation
 from gymnasium.wrappers.transform_observation import TransformObservation
-from gymnasium.wrappers.time_limit import TimeLimit
-from agents.wrappers import FootsiesSimpleActions, FootsiesEncourageAdvance, FootsiesPhasicMoveProgress, AppendSimpleHistoryWrapper
+try:
+    # Newer gymnasium versions expose wrappers at gymnasium.wrappers.
+    from gymnasium.wrappers import TimeLimit
+except ImportError:
+    # Older versions keep per-wrapper modules.
+    from gymnasium.wrappers.time_limit import TimeLimit
+from agents.wrappers import FootsiesSimpleActions, FootsiesEncourageAdvance, FootsiesPhasicMoveProgress, AppendSimpleHistoryWrapper, AggressiveRewardShapingWrapper, DefensiveRewardShapingWrapper
 from footsies_gym.envs.footsies import FootsiesEnv
 from footsies_gym.envs.exceptions import FootsiesGameClosedError
 from footsies_gym.wrappers.normalization import FootsiesNormalized
@@ -31,8 +45,12 @@ from args import MainArgs, parse_args, EnvArgs
 from opponents.self_play import SelfPlayManager
 from opponents.curriculum import BSpecialSpammer, CurriculumManager, BSpammer, NSpecialSpammer, NSpammer, WhiffPunisher
 from opponents.base import OpponentManager
+from opponents.shared_pool import SharedPoolOpponentManager
+from distributed.bridge_loader import SnapshotLoaderConfig, bootstrap_footsies_gym, create_snapshot_opponent_loader
+from distributed.opponent_pool import SharedOpponentPool
+from opponents.meta_counter import MetaCounterOpponent, MetaCounterOpponentManager, latest_checkpoint_dir, snapshot_for_path
 from intrinsic.base import IntrinsicRewardScheme
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from stable_baselines3.common.callbacks import BaseCallback
 from collections import deque
 from gymnasium.spaces import Discrete
@@ -41,6 +59,14 @@ from torch.utils.tensorboard import SummaryWriter # type: ignore
 from agents.wrappers import OpponentManagerWrapper
 
 LOGGER = logging.getLogger("main")
+_STEP_REGEX = re.compile(r"(?:step|updates?)[_-]?(\d+)", re.IGNORECASE)
+
+
+@dataclass(frozen=True)
+class CheckpointEvalRecord:
+    name: str
+    step: int
+    eval_win_rate: float
 
 
 def import_sb3(model: str, env: Env, parameters: dict) -> BaseAlgorithm:
@@ -156,9 +182,11 @@ def train(
     env: Env,
     n_episodes: int | None = None,
     n_timesteps: int | None = None,
+    update_interval_steps: int = 1,
     penalize_truncation: float | None = None,
     intrinsic_reward_scheme: IntrinsicRewardScheme | None = None,
     episode_finished_callback: Callable[[int], None] = lambda episode: None,
+    step_finished_callback: Callable[[int, FootsiesAgentBase], bool] = lambda step, agent: False,
     progress_bar: bool = True,
     progress_bar_kwargs: dict | None = None,
     skip_freeze: bool = True,
@@ -173,9 +201,11 @@ def train(
     - `env`: the Gymnasium environment to train on
     - `n_episodes`: if specified, the number of training episodes. Should not be specified along with `n_timesteps`
     - `n_timesteps`: if specified, the number of timesteps to train on. Should not be specified along with `n_episodes`
+    - `update_interval_steps`: how many environment steps to collect before applying updates
     - `penalize_truncation`: penalize the agent if the time limit was exceeded, to discourage lengthening the episode
     - `intrinsic_reward`: the intrinsic reward scheme to use, if any
     - `episode_finished_callback`: function that will be called after each episode is finished
+    - `step_finished_callback`: function called after each environment step with global step and agent
     - `progress_bar`: whether to display a progress bar (with `tqdm`)
     - `progress_bar_kwargs`: keyword arguments to pass to the `tqdm` progress bar
     - `skip_freeze`: whether to skip environment freezes, such as histop in FOOTSIES
@@ -215,7 +245,22 @@ def train(
 
     timestep_counter = 0
 
+    if update_interval_steps <= 0:
+        raise ValueError("update_interval_steps must be greater than 0")
+
+    pending_updates: list[tuple] = []
+
+    stop_requested = False
+
+    def flush_pending_updates():
+        nonlocal pending_updates
+        for upd in pending_updates:
+            agent.update(*upd)
+        pending_updates = []
+
     for episode in training_iterator:
+        if stop_requested:
+            break
         obs, info = env.reset(seed=seed)
         
         terminated = False
@@ -248,11 +293,18 @@ def train(
                     LOGGER.warning("'intrinsic reward' key already present in info, will overwrite it although it shouldn't be present in the first place")
                 info["intrinsic_reward"] = intrinsic_reward
 
-            agent.update(obs, next_obs, reward, terminated, truncated, info, next_info)
+            pending_updates.append((obs, next_obs, reward, terminated, truncated, info, next_info))
+            if len(pending_updates) >= update_interval_steps or terminated or truncated:
+                flush_pending_updates()
+
             obs = next_obs
             info = next_info
 
             timestep_counter += 1
+            stop_requested = step_finished_callback(timestep_counter, agent)
+            if stop_requested:
+                flush_pending_updates()
+                break
 
         LOGGER.debug("Episode finished with reward %s and info %s, with termination (%s) or truncation (%s)", reward, info, terminated, truncated)
 
@@ -277,10 +329,55 @@ def observation_to_torch(obs: np.ndarray) -> T.Tensor:
     return T.from_numpy(obs).float().unsqueeze(0)
 
 
+def _extract_step(name: str) -> int:
+    match = _STEP_REGEX.search(name)
+    if match is None:
+        return 0
+    return int(match.group(1))
+
+
+def register_shared_pool_snapshots(pool: SharedOpponentPool, snapshot_roots: dict[str, int | float | bool | str]) -> int:
+    """Scan style-tagged roots and register discovered checkpoints in the pool."""
+    discovered = 0
+    for style, root_raw in snapshot_roots.items():
+        root = os.fspath(root_raw)
+        if not os.path.exists(root):
+            LOGGER.warning("Shared-pool snapshot root for style '%s' does not exist: %s", style, root)
+            continue
+
+        for current_root, dirs, _ in os.walk(root):
+            # We only care about checkpoint-like directories that contain an actor file.
+            for d in dirs:
+                candidate = os.path.join(current_root, d)
+                actor_path = os.path.join(candidate, "actor")
+                if os.path.exists(actor_path):
+                    pool.register_snapshot(
+                        style=style,
+                        learner_step=_extract_step(d),
+                        checkpoint_path=candidate,
+                    )
+                    discovered += 1
+
+    return discovered
+
+
+def count_periodic_snapshots(model_folder: str, agent_name: str) -> int:
+    """Count periodic snapshot directories for the given agent name."""
+    if not os.path.exists(model_folder):
+        return 0
+
+    prefix = f"{agent_name}_step_"
+    return sum(
+        1
+        for child in os.listdir(model_folder)
+        if child.startswith(prefix) and os.path.isdir(os.path.join(model_folder, child))
+    )
+
+
 def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent: bool = False, seed: int | None = None) -> Env:
     # Create environment with initial wrappers
     if args.is_footsies:
-        opponent = dummy_opponent if use_custom_opponent or args.self_play.enabled or args.curriculum.enabled else None
+        opponent = dummy_opponent if use_custom_opponent or args.self_play.enabled or args.curriculum.enabled or args.shared_pool.enabled else None
 
         env = FootsiesEnv(
             opponent=opponent,
@@ -315,6 +412,46 @@ def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent:
         if args.footsies_wrapper_adv:
             env = FootsiesEncourageAdvance(
                 env,
+                log_dir=log_dir,
+            )
+
+        if args.aggressive_reward.enabled:
+            env = AggressiveRewardShapingWrapper(
+                env,
+                activation_mode=args.aggressive_reward.activation_mode,
+                target_style=args.aggressive_reward.target_style,
+                reward_distance_closed=args.aggressive_reward.reward_distance_closed,
+                reward_block=args.aggressive_reward.reward_block,
+                reward_pressure=args.aggressive_reward.reward_pressure,
+                reward_hit=args.aggressive_reward.reward_hit,
+                reward_position_advantage=args.aggressive_reward.reward_position_advantage,
+                penalty_corner=args.aggressive_reward.penalty_corner,
+                penalty_excessive_distance=args.aggressive_reward.penalty_excessive_distance,
+                corner_threshold_ratio=args.aggressive_reward.corner_threshold_ratio,
+                guard_delta_threshold=args.aggressive_reward.guard_delta_threshold,
+                block_move_index=args.aggressive_reward.block_move_index,
+                min_reward_distance=args.aggressive_reward.min_reward_distance,
+                log_dir=log_dir,
+            )
+
+        if args.defensive_reward.enabled:
+            env = DefensiveRewardShapingWrapper(
+                env,
+                activation_mode=args.defensive_reward.activation_mode,
+                target_style=args.defensive_reward.target_style,
+                reward_health_advantage=args.defensive_reward.reward_health_advantage,
+                reward_whiff_punish=args.defensive_reward.reward_whiff_punish,
+                reward_block_punish=args.defensive_reward.reward_block_punish,
+                reward_tight_play=args.defensive_reward.reward_tight_play,
+                reward_survival_vs_aggressive=args.defensive_reward.reward_survival_vs_aggressive,
+                reward_accuracy_episode=args.defensive_reward.reward_accuracy_episode,
+                penalty_low_accuracy_episode=args.defensive_reward.penalty_low_accuracy_episode,
+                penalty_wild_swing=args.defensive_reward.penalty_wild_swing,
+                guard_delta_threshold=args.defensive_reward.guard_delta_threshold,
+                tight_distance_ratio=args.defensive_reward.tight_distance_ratio,
+                punish_window_steps=args.defensive_reward.punish_window_steps,
+                min_attempts_for_accuracy=args.defensive_reward.min_attempts_for_accuracy,
+                accuracy_target=args.defensive_reward.accuracy_target,
                 log_dir=log_dir,
             )
 
@@ -403,6 +540,77 @@ def create_env(args: EnvArgs, log_dir: str | None = "runs", use_custom_opponent:
             LOGGER.info("Activated curriculum learning")
 
             env = OpponentManagerWrapper(env, curriculum_manager)
+
+        elif args.shared_pool.enabled:
+            bootstrap_footsies_gym(args.shared_pool.footsies_project_root)
+
+            pool = SharedOpponentPool(
+                recent_k_per_style=args.shared_pool.recent_k_per_style,
+                recent_prob_start=args.shared_pool.recent_prob_start,
+                recent_prob_end=args.shared_pool.recent_prob_end,
+                matchup_prob_start=args.shared_pool.matchup_prob_start,
+                matchup_prob_end=args.shared_pool.matchup_prob_end,
+                anneal_steps=args.shared_pool.anneal_steps,
+                seed=args.shared_pool.seed,
+            )
+            discovered = register_shared_pool_snapshots(pool, args.shared_pool.snapshot_roots)
+            if discovered == 0 and args.shared_pool.require_snapshots:
+                raise ValueError("shared-pool mode was enabled but no snapshots were discovered")
+
+            loader = create_snapshot_opponent_loader(
+                env,
+                config=SnapshotLoaderConfig(
+                    default_model=args.shared_pool.default_model,
+                ),
+            )
+            manager = SharedPoolOpponentManager(
+                pool=pool,
+                loader=loader,
+                initial_global_step=args.shared_pool.initial_global_step,
+                learner_style=args.shared_pool.learner_style,
+                matchup_shift_max=args.shared_pool.matchup_shift_max,
+                matchup_shift_step=args.shared_pool.matchup_shift_step,
+                switch_interval_episodes=args.shared_pool.switch_interval_episodes,
+            )
+
+            LOGGER.info("Activated shared-pool opponents with %s discovered snapshots", discovered)
+
+            env = OpponentManagerWrapper(env, manager)
+
+        elif args.meta_counter.enabled:
+            loader = create_snapshot_opponent_loader(
+                env,
+                config=SnapshotLoaderConfig(
+                    default_model=args.meta_counter.default_model,
+                ),
+            )
+
+            aggressive_checkpoint = args.meta_counter.aggressive_checkpoint or latest_checkpoint_dir(args.meta_counter.aggressive_root)
+            defensive_checkpoint = args.meta_counter.defensive_checkpoint or latest_checkpoint_dir(args.meta_counter.defensive_root)
+
+            aggressive_opponent = loader(snapshot_for_path(aggressive_checkpoint, style="aggressive", snapshot_id=1))
+            defensive_opponent = loader(snapshot_for_path(defensive_checkpoint, style="defensive", snapshot_id=2))
+            if aggressive_opponent is None or defensive_opponent is None:
+                raise ValueError("meta-counter mode failed to load aggressive/defensive opponents")
+
+            meta_counter = MetaCounterOpponent(
+                aggressive=aggressive_opponent,
+                defensive=defensive_opponent,
+                switch_cooldown_steps=args.meta_counter.switch_cooldown_steps,
+                switch_up_threshold=args.meta_counter.switch_up_threshold,
+                switch_down_threshold=args.meta_counter.switch_down_threshold,
+                ema_decay=args.meta_counter.ema_decay,
+                guard_delta_threshold=args.meta_counter.guard_delta_threshold,
+            )
+            manager = MetaCounterOpponentManager(meta_counter)
+
+            LOGGER.info(
+                "Activated meta-counter opponents with aggressive='%s' defensive='%s'",
+                aggressive_checkpoint,
+                defensive_checkpoint,
+            )
+
+            env = OpponentManagerWrapper(env, manager)
 
     if seed is not None:
         env.action_space.seed(seed)
@@ -564,7 +772,7 @@ def main(args: MainArgs):
         LOGGER.info(agent_initialization_msg)
 
     if args.misc.load:
-        load_agent(agent, args.agent.name)
+        load_agent(agent, args.agent.name, folder=args.misc.model_folder)
 
     if args.against_self:
         if isinstance(agent, BaseAlgorithm):
@@ -625,6 +833,7 @@ def main(args: MainArgs):
                 logging_callback = WinRateCallback(
                     log_frequency=args.misc.log_frequency,
                     log_dir=log_dir,
+                    last=args.misc.win_rate_over_last_games,
                     start_step=args.misc.log_step_start,
                 )
             else:
@@ -656,14 +865,434 @@ def main(args: MainArgs):
             close_resources(env, agent)
 
     else:
+        last_snapshot_step = 0
+        warmup_history: deque[tuple[int, float, float]] = deque([], maxlen=args.warmup_stop.history_windows)
+        warmup_plateau_passes = 0
+        previous_warmup_eval: tuple[int, float, float, int, int] | None = None
+        warmup_gate_file = None
+        warmup_gate_writer = None
+        reset_log_file = None
+        reset_log_writer = None
+        snapshots_published = 0
+        reset_count = 0
+        consecutive_collapses = 0
+        session_best_eval_win_rate = float("-inf")
+        eval_win_rate_history: deque[float] = deque([], maxlen=max(2, args.stochastic_reset.instability_history_checks))
+        last_curriculum_opponent_idx: int | None = None
+        recent_checkpoint_pool: deque[CheckpointEvalRecord] = deque([], maxlen=max(1, args.stochastic_reset.recent_pool_size))
+        elite_checkpoint_pool: list[CheckpointEvalRecord] = []
+
+        if args.warmup_stop.enabled:
+            os.makedirs(log_dir, exist_ok=True)
+            warmup_gate_file = open(os.path.join(log_dir, "warmup_gate.csv"), "wt", newline="")
+            warmup_gate_writer = csv.writer(warmup_gate_file, dialect="unix", quoting=csv.QUOTE_MINIMAL)
+            warmup_gate_writer.writerow((
+                "step",
+                "win_rate",
+                "entropy",
+                "snapshot_count",
+                "plateau_passes",
+                "criteria_met",
+                "prev_step",
+                "prev_win_rate",
+                "prev_entropy",
+                "prev_snapshot_count",
+                "prev_plateau_passes",
+                "delta_win_rate",
+                "delta_entropy",
+                "delta_snapshot_count",
+                "delta_plateau_passes",
+            ))
+
+        if args.stochastic_reset.enabled:
+            os.makedirs(log_dir, exist_ok=True)
+            reset_log_file = open(os.path.join(log_dir, "stochastic_reset.csv"), "wt", newline="")
+            reset_log_writer = csv.writer(reset_log_file, dialect="unix", quoting=csv.QUOTE_MINIMAL)
+            reset_log_writer.writerow((
+                "step",
+                "snapshot_name",
+                "current_eval_win_rate",
+                "session_best_eval_win_rate",
+                "normalized_drawdown",
+                "local_win_rate_change",
+                "instability_std",
+                "best_elite_win_rate",
+                "collapse_gap",
+                "trigger_count",
+                "severe_trigger_count",
+                "reset_tier",
+                "collapse",
+                "consecutive_collapses",
+                "curriculum_opponent_idx",
+                "curriculum_opponent_episodes",
+                "recent_sample_probability",
+                "sample_source",
+                "selected_checkpoint",
+                "loaded",
+                "reset_count",
+            ))
+
+        def current_curriculum_state() -> tuple[int | None, int | None, bool]:
+            try:
+                manager = extract_opponent_manager(env)
+            except ValueError:
+                return None, None, False
+
+            if not isinstance(manager, CurriculumManager):
+                return None, None, False
+
+            opponent_idx = manager.current_opponent_idx
+            opponent_episodes = manager.current_opponent_episodes
+            in_grace = opponent_episodes < args.stochastic_reset.curriculum_grace_episodes
+            return opponent_idx, opponent_episodes, in_grace
+
+        def evaluate_reset_metric(current_agent: FootsiesAgentBase) -> float | None:
+            if isinstance(current_agent, TrainingLoggerWrapper):
+                return float(current_agent.win_rate)
+            return None
+
+        def upsert_elite(record: CheckpointEvalRecord):
+            nonlocal elite_checkpoint_pool
+
+            elite_checkpoint_pool = [r for r in elite_checkpoint_pool if r.name != record.name]
+            elite_checkpoint_pool.append(record)
+            elite_checkpoint_pool.sort(key=lambda r: r.eval_win_rate, reverse=True)
+            elite_checkpoint_pool = elite_checkpoint_pool[:max(1, args.stochastic_reset.elite_pool_size)]
+
+        def sample_reset_checkpoint(current_reset_count: int, collapse_gap: float, current_snapshot_name: str, consecutive_collapse_count: int) -> tuple[CheckpointEvalRecord | None, str, float]:
+            recent_records = list(recent_checkpoint_pool)
+            if args.stochastic_reset.exclude_current_from_recent:
+                recent_records = [record for record in recent_records if record.name != current_snapshot_name]
+
+            elite_records = elite_checkpoint_pool
+            p_recent = max(
+                args.stochastic_reset.recent_prob_floor,
+                args.stochastic_reset.recent_prob_start - args.stochastic_reset.recent_prob_decay_per_reset * current_reset_count,
+            )
+
+            if collapse_gap >= args.stochastic_reset.severe_gap_threshold:
+                p_recent = min(p_recent, args.stochastic_reset.severe_recent_prob_cap)
+
+            if consecutive_collapse_count >= args.stochastic_reset.consecutive_collapse_trigger:
+                p_recent = min(p_recent, args.stochastic_reset.consecutive_recent_prob_cap)
+
+            if not recent_records and not elite_records:
+                return None, "none", p_recent
+
+            choose_recent = random.random() < p_recent
+            if choose_recent and recent_records:
+                # Linearly favor newer snapshots while keeping support over the whole recent pool.
+                weights = list(range(1, len(recent_records) + 1))
+                return random.choices(recent_records, weights=weights, k=1)[0], "recent", p_recent
+
+            if elite_records:
+                return random.choice(elite_records), "elite", p_recent
+
+            weights = list(range(1, len(recent_records) + 1))
+            return random.choices(recent_records, weights=weights, k=1)[0], "recent-fallback", p_recent
+
+        def prune_non_pool_snapshots():
+            keep_names = {record.name for record in recent_checkpoint_pool}
+            keep_names.update(record.name for record in elite_checkpoint_pool)
+
+            snapshot_prefix = f"{args.agent.name}_step_"
+            if not os.path.isdir(args.misc.model_folder):
+                return
+
+            for entry in os.listdir(args.misc.model_folder):
+                if not entry.startswith(snapshot_prefix):
+                    continue
+                if entry in keep_names:
+                    continue
+
+                entry_path = os.path.join(args.misc.model_folder, entry)
+                if os.path.isdir(entry_path):
+                    shutil.rmtree(entry_path, ignore_errors=True)
+                    LOGGER.info("Pruned snapshot '%s' because it is outside recent/elite pools", entry)
+
+        def maybe_apply_stochastic_reset(step: int, current_agent: FootsiesAgentBase, snapshot_name: str):
+            nonlocal snapshots_published
+            nonlocal reset_count
+            nonlocal consecutive_collapses
+            nonlocal session_best_eval_win_rate
+            nonlocal last_curriculum_opponent_idx
+
+            if not args.stochastic_reset.enabled:
+                return
+
+            current_eval_win_rate = evaluate_reset_metric(current_agent)
+            if current_eval_win_rate is None:
+                LOGGER.warning("Stochastic reset requires TrainingLoggerWrapper win rate metric; skipping")
+                return
+
+            session_best_eval_win_rate = max(session_best_eval_win_rate, current_eval_win_rate)
+            previous_eval_win_rate = eval_win_rate_history[-1] if eval_win_rate_history else current_eval_win_rate
+            local_win_rate_change = current_eval_win_rate - previous_eval_win_rate
+            eval_win_rate_history.append(current_eval_win_rate)
+            instability_std = statistics.pstdev(eval_win_rate_history) if len(eval_win_rate_history) >= 2 else 0.0
+            normalized_drawdown = 0.0 if session_best_eval_win_rate <= 0 else max(0.0, (session_best_eval_win_rate - current_eval_win_rate) / session_best_eval_win_rate)
+
+            curriculum_opponent_idx, curriculum_opponent_episodes, curriculum_in_grace = current_curriculum_state()
+            curriculum_recent_switch = curriculum_opponent_idx is not None and curriculum_opponent_idx != last_curriculum_opponent_idx
+            if curriculum_opponent_idx is not None:
+                last_curriculum_opponent_idx = curriculum_opponent_idx
+
+            snapshots_published += 1
+            record = CheckpointEvalRecord(
+                name=snapshot_name,
+                step=step,
+                eval_win_rate=current_eval_win_rate,
+            )
+            recent_checkpoint_pool.append(record)
+            upsert_elite(record)
+
+            if snapshots_published % max(1, args.stochastic_reset.eval_interval_snapshots) != 0:
+                return
+
+            best_elite_win_rate = max((r.eval_win_rate for r in elite_checkpoint_pool), default=current_eval_win_rate)
+            collapse_gap = best_elite_win_rate - current_eval_win_rate
+            drawdown_triggered = normalized_drawdown >= args.stochastic_reset.normalized_drawdown_trigger
+            local_drop_triggered = local_win_rate_change <= -args.stochastic_reset.local_drop_trigger
+            instability_triggered = instability_std >= args.stochastic_reset.instability_threshold
+            severe_drawdown_triggered = normalized_drawdown >= args.stochastic_reset.severe_drawdown_trigger
+            severe_local_drop_triggered = local_win_rate_change <= -args.stochastic_reset.severe_local_drop_trigger
+            severe_instability_triggered = instability_std >= (args.stochastic_reset.instability_threshold * args.stochastic_reset.severe_instability_multiplier)
+            trigger_count = sum((drawdown_triggered, local_drop_triggered, instability_triggered))
+            severe_trigger_count = sum((severe_drawdown_triggered, severe_local_drop_triggered, severe_instability_triggered))
+            collapse = (
+                len(eval_win_rate_history) >= args.stochastic_reset.min_eval_checks_before_reset
+                and not curriculum_recent_switch
+                and not curriculum_in_grace
+                and trigger_count >= 1
+            )
+            consecutive_collapses = (consecutive_collapses + 1) if collapse else 0
+
+            reset_tier = 0
+            if collapse:
+                if severe_trigger_count >= args.stochastic_reset.tier3_severe_trigger_count:
+                    reset_tier = 3
+                elif severe_trigger_count >= 1 or trigger_count >= args.stochastic_reset.tier2_trigger_count or consecutive_collapses >= args.stochastic_reset.consecutive_collapse_trigger:
+                    reset_tier = 2
+                else:
+                    reset_tier = 1
+
+            sample_source = "none"
+            selected_checkpoint_name = ""
+            loaded = False
+            selected_record = None
+            p_recent = max(
+                args.stochastic_reset.recent_prob_floor,
+                args.stochastic_reset.recent_prob_start - args.stochastic_reset.recent_prob_decay_per_reset * reset_count,
+            )
+
+            if collapse:
+                selected_record, sample_source, p_recent = sample_reset_checkpoint(
+                    current_reset_count=reset_count,
+                    collapse_gap=collapse_gap,
+                    current_snapshot_name=snapshot_name,
+                    consecutive_collapse_count=consecutive_collapses,
+                )
+                if reset_tier >= 2:
+                    p_recent = min(p_recent, args.stochastic_reset.severe_recent_prob_cap)
+                    if elite_checkpoint_pool and (reset_tier >= 3 or severe_trigger_count >= 1):
+                        sample_source = "elite"
+                        selected_record = random.choice(elite_checkpoint_pool)
+                if selected_record is not None:
+                    selected_checkpoint_name = selected_record.name
+                    loaded = load_agent(current_agent, selected_record.name, folder=args.misc.model_folder)
+                    if loaded:
+                        reset_count += 1
+                        if isinstance(current_agent, TrainingLoggerWrapper):
+                            current_agent.recent_wins.clear()
+                            current_agent.agent.reset()
+                        LOGGER.warning(
+                            "Stochastic reset fired at step %s: current_eval=%.3f best_elite=%.3f loaded='%s' source=%s resets=%s",
+                            step,
+                            current_eval_win_rate,
+                            best_elite_win_rate,
+                            selected_checkpoint_name,
+                            sample_source,
+                            reset_count,
+                        )
+
+            if reset_log_writer is not None:
+                reset_log_writer.writerow((
+                    step,
+                    snapshot_name,
+                    current_eval_win_rate,
+                    session_best_eval_win_rate,
+                    normalized_drawdown,
+                    local_win_rate_change,
+                    instability_std,
+                    best_elite_win_rate,
+                    collapse_gap,
+                    trigger_count,
+                    severe_trigger_count,
+                    reset_tier,
+                    int(collapse),
+                    consecutive_collapses,
+                    curriculum_opponent_idx,
+                    curriculum_opponent_episodes,
+                    p_recent,
+                    sample_source,
+                    selected_checkpoint_name,
+                    int(loaded),
+                    reset_count,
+                ))
+                reset_log_file.flush()
+
+            prune_non_pool_snapshots()
+
+        def periodic_snapshot_callback(step: int, current_agent: FootsiesAgentBase):
+            nonlocal last_snapshot_step
+
+            interval = args.misc.snapshot_publish_interval_steps
+            if interval <= 0:
+                return
+            if step - last_snapshot_step < interval:
+                return
+
+            snapshot_name = f"{args.agent.name}_step_{step}"
+            save_agent(current_agent, snapshot_name, folder=args.misc.model_folder)
+            save_agent_parameters(args.agent.kwargs, snapshot_name, folder=args.misc.model_folder)
+            last_snapshot_step = step
+            LOGGER.info("Published periodic snapshot '%s' at step %s", snapshot_name, step)
+            maybe_apply_stochastic_reset(step, current_agent, snapshot_name)
+
+        def warmup_stop_callback(step: int, current_agent: FootsiesAgentBase) -> bool:
+            nonlocal warmup_plateau_passes
+            nonlocal previous_warmup_eval
+
+            if not args.warmup_stop.enabled:
+                return False
+            if step < args.warmup_stop.min_steps:
+                return False
+            if step >= args.warmup_stop.max_steps:
+                LOGGER.info("Warmup hard stop reached at step %s", step)
+                return True
+            if step % args.misc.log_frequency != 0:
+                return False
+            if not isinstance(current_agent, TrainingLoggerWrapper):
+                LOGGER.warning("Warmup-stop requires TrainingLoggerWrapper metrics; skipping automatic stop")
+                return False
+
+            entropy = current_agent.evaluate_custom_metric("Learning/Policy entropy")
+            if entropy is None:
+                LOGGER.warning("Warmup-stop could not evaluate policy entropy; skipping automatic stop")
+                return False
+
+            win_rate = current_agent.win_rate
+            warmup_history.append((step, win_rate, float(entropy)))
+
+            if len(warmup_history) < args.warmup_stop.history_windows:
+                return False
+
+            snapshot_count = count_periodic_snapshots(args.misc.model_folder, args.agent.name)
+            recent_win_rates = [entry[1] for entry in warmup_history]
+            recent_entropies = [entry[2] for entry in warmup_history]
+
+            criteria_met = (
+                win_rate >= args.warmup_stop.win_rate_threshold
+                and min(recent_entropies) >= args.warmup_stop.entropy_floor
+                and (max(recent_win_rates) - min(recent_win_rates)) <= args.warmup_stop.win_rate_plateau_delta
+                and (max(recent_entropies) - min(recent_entropies)) <= args.warmup_stop.entropy_plateau_delta
+                and snapshot_count >= args.warmup_stop.snapshot_count_min
+            )
+
+            if criteria_met:
+                warmup_plateau_passes += 1
+            else:
+                warmup_plateau_passes = 0
+
+            prev_step, prev_win_rate, prev_entropy, prev_snapshot_count, prev_plateau_passes = previous_warmup_eval if previous_warmup_eval is not None else (None, None, None, None, None)
+            delta_win_rate = (win_rate - prev_win_rate) if prev_win_rate is not None else None
+            delta_entropy = (float(entropy) - prev_entropy) if prev_entropy is not None else None
+            delta_snapshot_count = (snapshot_count - prev_snapshot_count) if prev_snapshot_count is not None else None
+            delta_plateau_passes = (warmup_plateau_passes - prev_plateau_passes) if prev_plateau_passes is not None else None
+
+            LOGGER.info(
+                "Warmup gate eval step=%s win_rate=%.3f entropy=%.3f snapshots=%s plateau_passes=%s criteria_met=%s prev_win_rate=%s prev_entropy=%s prev_snapshots=%s prev_plateau_passes=%s",
+                step,
+                win_rate,
+                float(entropy),
+                snapshot_count,
+                warmup_plateau_passes,
+                criteria_met,
+                f"{prev_win_rate:.3f}" if prev_win_rate is not None else "n/a",
+                f"{prev_entropy:.3f}" if prev_entropy is not None else "n/a",
+                prev_snapshot_count if prev_snapshot_count is not None else "n/a",
+                prev_plateau_passes if prev_plateau_passes is not None else "n/a",
+            )
+
+            if isinstance(current_agent, TrainingLoggerWrapper) and current_agent.summary_writer is not None:
+                writer = current_agent.summary_writer
+                writer.add_scalar("WarmupGate/Win rate", win_rate, step)
+                writer.add_scalar("WarmupGate/Entropy", float(entropy), step)
+                writer.add_scalar("WarmupGate/Snapshot count", snapshot_count, step)
+                writer.add_scalar("WarmupGate/Plateau passes", warmup_plateau_passes, step)
+                writer.add_scalar("WarmupGate/Criteria met", int(criteria_met), step)
+
+                if prev_win_rate is not None:
+                    writer.add_scalar("WarmupGate/Previous win rate", prev_win_rate, step)
+                    writer.add_scalar("WarmupGate/Delta win rate", delta_win_rate, step)
+                if prev_entropy is not None:
+                    writer.add_scalar("WarmupGate/Previous entropy", prev_entropy, step)
+                    writer.add_scalar("WarmupGate/Delta entropy", delta_entropy, step)
+                if prev_snapshot_count is not None:
+                    writer.add_scalar("WarmupGate/Previous snapshot count", prev_snapshot_count, step)
+                    writer.add_scalar("WarmupGate/Delta snapshot count", delta_snapshot_count, step)
+                if prev_plateau_passes is not None:
+                    writer.add_scalar("WarmupGate/Previous plateau passes", prev_plateau_passes, step)
+                    writer.add_scalar("WarmupGate/Delta plateau passes", delta_plateau_passes, step)
+
+            if warmup_gate_writer is not None:
+                warmup_gate_writer.writerow((
+                    step,
+                    win_rate,
+                    float(entropy),
+                    snapshot_count,
+                    warmup_plateau_passes,
+                    int(criteria_met),
+                    prev_step,
+                    prev_win_rate,
+                    prev_entropy,
+                    prev_snapshot_count,
+                    prev_plateau_passes,
+                    delta_win_rate,
+                    delta_entropy,
+                    delta_snapshot_count,
+                    delta_plateau_passes,
+                ))
+                warmup_gate_file.flush()
+
+            previous_warmup_eval = (step, win_rate, float(entropy), snapshot_count, warmup_plateau_passes)
+
+            if warmup_plateau_passes >= args.warmup_stop.patience_checks:
+                LOGGER.info(
+                    "Warmup stop criteria satisfied at step %s (win_rate=%.3f, entropy=%.3f, snapshots=%s)",
+                    step,
+                    win_rate,
+                    entropy,
+                    snapshot_count,
+                )
+                return True
+
+            return False
+
+        def step_callback(step: int, current_agent: FootsiesAgentBase) -> bool:
+            periodic_snapshot_callback(step, current_agent)
+            return warmup_stop_callback(step, current_agent)
+
         train_kwargs = {
             "n_episodes": args.episodes,
             "n_timesteps": args.time_steps,
+            "update_interval_steps": args.update_interval_steps,
             "penalize_truncation": args.penalize_truncation,
             "intrinsic_reward_scheme": intrinsic_reward_scheme,
             "progress_bar_kwargs": args.progress_bar_kwargs,
             "skip_freeze": args.skip_freeze,
             "initial_seed": args.seed,
+            "step_finished_callback": step_callback,
         }
 
         if args.misc.hogwild:
@@ -719,11 +1348,15 @@ def main(args: MainArgs):
             
             finally:
                 close_resources(env, agent)
+                if warmup_gate_file is not None:
+                    warmup_gate_file.close()
+                if reset_log_file is not None:
+                    reset_log_file.close()
                 
     if args.misc.save:
-        save_agent(agent, args.agent.name)
-        save_agent_parameters(args.agent.kwargs, args.agent.name)
-        save_agent_training_args(asdict(args), args.agent.name)
+        save_agent(agent, args.agent.name, folder=args.misc.model_folder)
+        save_agent_parameters(args.agent.kwargs, args.agent.name, folder=args.misc.model_folder)
+        save_agent_training_args(asdict(args), args.agent.name, folder=args.misc.model_folder)
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@ from copy import copy
 from typing import Any, Callable
 from gymnasium import Env, ObservationWrapper, ActionWrapper
 from stable_baselines3.common.base_class import BaseAlgorithm
-from agents.wrappers import FootsiesSimpleActions, FootsiesSimpleActionExecutor
+from agents.wrappers import FootsiesSimpleActions, FootsiesSimpleActionExecutor, FootsiesPhasicMoveProgress
 
 
 def wrap_policy(
